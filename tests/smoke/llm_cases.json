@@ -151,5 +151,25 @@
     "thought_tokens": null,
     "model": "gemini-3.5-flash-lite",
     "tool_tokens": 69
+  },
+  {
+    "prompt": "I'm drafting a landing page about estate planning services - research keyword ideas around 'estate planning' and 'living trust' for customer {customer_id}.",
+    "expected_tool": "planning_generate_keyword_ideas"
+  },
+  {
+    "prompt": "Suggest new keywords I could target for a page about solar panel installation, using customer {customer_id}.",
+    "expected_tool": "planning_generate_keyword_ideas"
+  },
+  {
+    "prompt": "What is the monthly search volume and average CPC for 'living trust' and 'estate planning attorney' in account {customer_id}?",
+    "expected_tool": "planning_generate_keyword_historical_metrics"
+  },
+  {
+    "prompt": "Forecast the clicks and cost over the next 30 days for the keywords 'estate planning' and 'living trust' at a $50 daily budget for customer {customer_id}.",
+    "expected_tool": "planning_generate_keyword_forecast_metrics"
+  },
+  {
+    "prompt": "What is the geo target ID for California?",
+    "expected_tool": "planning_suggest_geo_target_constants"
   }
 ]

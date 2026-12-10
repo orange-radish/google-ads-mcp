@@ -28,6 +28,7 @@ An [MCP (Model Context Protocol)](https://modelcontextprotocol.io) server that e
 The Google Ads MCP Server exposes [MCP Tools](https://modelcontextprotocol.io/docs/concepts/tools) and [MCP Resources](https://modelcontextprotocol.io/docs/concepts/resources) backed by the [Google Ads API](https://developers.google.com/google-ads/api/reference/rpc/latest/overview). It supports:
 
 - **Read & reporting workflows**: GAQL queries, accessible customer discovery, resource field metadata, and API reference resources.
+- **Keyword planning**: Keyword ideas, historical search volume, and traffic and cost forecasts from the Keyword Planner (`KeywordPlanIdeaService`).
 - **Guarded account mutations**: Asset creation, video uploads, and label management protected by a two-step **Propose & Confirm** workflow.
 - **Flexible deployment**: Run locally over `stdio` with Application Default Credentials, or over **Streamable HTTP** with FastMCP's OAuth proxy and structured audit logging.
 
@@ -168,6 +169,14 @@ By default, tools are mounted with their category namespace prefix (`<namespace>
 | `assets_upload_video_asset` | `assets` | Mutate | Uploads a local video file to YouTube via a background task so it can be referenced by video assets (local `stdio` mode only). |
 | `labels_manage_labels` | `labels` | Mutate | Creates, updates, and removes account labels. |
 | `labels_manage_label_associations` | `labels` | Mutate | Creates and removes label associations on `CAMPAIGN`, `CUSTOMER`, `AD_GROUP`, and `AD_GROUP_CRITERION` resources. |
+| `planning_generate_keyword_ideas` | `planning` | Read | Generates keyword ideas from seed keywords, a page URL, or a whole site, with search volume, competition, and top-of-page bid estimates. |
+| `planning_generate_keyword_historical_metrics` | `planning` | Read | Retrieves historical search volume, competition, and average CPC for a specific list of keywords. |
+| `planning_generate_keyword_forecast_metrics` | `planning` | Read | Forecasts clicks, cost, average CPC, conversions, and average CPA for a keyword list, budget, and bidding strategy. A projection only: nothing is created in the account. |
+| `planning_suggest_geo_target_constants` | `planning` | Read | Resolves place names such as "California" into the geo target constant IDs the planning tools accept. |
+
+#### Keyword planning access requirements
+
+The `planning` tools call `KeywordPlanIdeaService`, which needs a developer token with at least [Basic access](https://developers.google.com/google-ads/api/docs/access-levels). **Explorer access is not enough**: it is the level granted automatically when you first apply, and it blocks `KeywordPlanIdeaService` against production accounts. Test-level tokens are limited to test accounts, which return little or no planning data. Apply to upgrade the token to Basic before using these tools on a real account.
 
 ### Available Resources
 
@@ -214,6 +223,9 @@ namespaces:
     prefix: "metadata"
     enabled_tools:
       - get_resource_metadata: true
+
+  # Enable the keyword planning tools -> "planning_generate_keyword_ideas"
+  planning: true
 
   # Disable mutate categories for a strictly read-only deployment
   labels: false
@@ -376,6 +388,9 @@ Launch your MCP client and verify that `google-ads-mcp` appears in the connected
 - `What customers do I have access to?`
 - `How many active campaigns do I have for customer ID 1234567890?`
 - `How is my campaign performance this week for customer ID 1234567890?`
+- `I'm designing a landing page for estate planning services. What keywords should the copy target, and what would 30 days of traffic cost at a $50 daily budget in California?`
+
+  This drives the whole planning loop: `generate_keyword_ideas` seeded from the page's themes, `generate_keyword_historical_metrics` on the shortlist, `suggest_geo_target_constants` to resolve "California", and `generate_keyword_forecast_metrics` for projected clicks and cost.
 
 > **Tip:** Most tools require a `customer_id`. Including the customer ID directly in your prompt makes switching across multiple accounts faster.
 
