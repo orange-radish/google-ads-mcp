@@ -800,7 +800,7 @@
       "annotations": {
         "readOnlyHint": true
       },
-      "description": "Forecasts clicks and cost for a candidate keyword list.\n\nThis is a what-if projection only: nothing is created or changed in the\nGoogle Ads account, and no campaign, ad group or keyword is saved. Use it\nafter shortlisting keywords to sanity-check whether a proposed budget can\nbuy meaningful traffic.\n\nThe forecast covers clicks, cost, average CPC, conversions and average CPA.\nImpressions and CTR are not available from this API method.",
+      "description": "Forecasts clicks and cost for a candidate keyword list.\n\nThis is a what-if projection only: nothing is created or changed in the\nGoogle Ads account, and no campaign, ad group or keyword is saved. Use it\nafter shortlisting keywords to sanity-check whether a proposed budget can\nbuy meaningful traffic.\n\nWhich metrics come back depends on the bidding strategy: MAXIMIZE_CLICKS\nand MANUAL_CPC forecast clicks (and average CPC); MAXIMIZE_CONVERSIONS\nforecasts conversions (and average CPA). Cost is forecast for all three.\nImpressions and CTR are not available from this API method.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -842,7 +842,7 @@
               }
             ],
             "default": null,
-            "description": "Daily spend target in micros. Required for\nMAXIMIZE_CLICKS and MAXIMIZE_CONVERSIONS, optional for MANUAL_CPC.\n1,000,000 micros = one unit of the account currency, so a $50/day\nbudget is 50000000."
+            "description": "Daily spend target in micros. Required for\nMAXIMIZE_CLICKS and MAXIMIZE_CONVERSIONS, optional for MANUAL_CPC.\n1,000,000 micros = one unit of the account currency, so a $50/day\nbudget is 50000000. The API enforces a minimum and reports it in\nthe error if the budget is too low."
           },
           "end_date": {
             "anyOf": [
@@ -854,11 +854,11 @@
               }
             ],
             "default": null,
-            "description": "Last day of the forecast period, \"YYYY-MM-DD\". Defaults to\n30 days after the start date."
+            "description": "Last day of the forecast period, \"YYYY-MM-DD\", within one\nyear from today. Defaults to 30 days after the start date."
           },
           "geo_target_constants": {
             "default": [],
-            "description": "Locations to forecast for, either ids or full\nresource names (\"21137\" or \"geoTargetConstants/21137\"). Use\n`suggest_geo_target_constants` to resolve a place name into an id.",
+            "description": "Up to 10 locations to forecast for, either ids\nor full resource names (\"21137\" or \"geoTargetConstants/21137\"). Use\n`suggest_geo_target_constants` to resolve a place name into an id.",
             "items": {
               "type": "string"
             },
@@ -925,7 +925,7 @@
               }
             ],
             "default": null,
-            "description": "First day of the forecast period, \"YYYY-MM-DD\". Defaults\nto tomorrow. Must be in the future."
+            "description": "First day of the forecast period, \"YYYY-MM-DD\". Must be in\nthe future in the account's time zone. Defaults to two days from\ntoday, which is valid for every time zone."
           }
         },
         "required": [
@@ -979,7 +979,7 @@
           },
           "geo_target_constants": {
             "default": [],
-            "description": "Locations to report volumes for, either ids or\nfull resource names (\"21137\" or \"geoTargetConstants/21137\"). Use\n`suggest_geo_target_constants` to resolve a place name into an id.",
+            "description": "Up to 10 locations to report volumes for, either\nids or full resource names (\"21137\" or \"geoTargetConstants/21137\").\nUse `suggest_geo_target_constants` to resolve a place name into an\nid.",
             "items": {
               "type": "string"
             },
@@ -1006,7 +1006,7 @@
             "type": "string"
           },
           "keywords": {
-            "description": "The keywords or phrases to look up.",
+            "description": "The keywords or phrases to look up, at most 10,000.",
             "items": {
               "type": "string"
             },
@@ -1049,7 +1049,7 @@
               }
             ],
             "default": null,
-            "description": "First month of the historical window, \"YYYY-MM\".\nMust be supplied together with `end_year_month`. Defaults to the\nAPI's own window (roughly the last 12 months) when omitted."
+            "description": "First month of the historical window, \"YYYY-MM\".\nMust be supplied together with `end_year_month`. Defaults to the\nAPI's own window (the last 12 months) when omitted. Data goes back\nat most 4 years."
           }
         },
         "required": [
@@ -1086,7 +1086,7 @@
       "annotations": {
         "readOnlyHint": true
       },
-      "description": "Generates NEW keyword ideas with search volume and bid estimates.\n\nThis is a research/discovery tool: it asks Google for keywords related to\nthe seeds you provide. It does NOT list the keywords already present in an\naccount - for that, use the `search` tool on the `ad_group_criterion`\nresource.\n\n### Designing a landing page or ad copy\nThis is the primary use case. When researching keywords for a page that is\nstill being designed, seed with 3-10 candidate keywords derived from the\npage's topic and copy themes; `page_url` is optional and is most useful for\nanalyzing a competitor's page or an existing draft. Call this tool\niteratively as the copy themes evolve, then shortlist the best ideas and\npass them to `generate_keyword_historical_metrics` for detail, and to\n`generate_keyword_forecast_metrics` to project clicks and cost.",
+      "description": "Generates NEW keyword ideas with search volume and bid estimates.\n\nThis is a research/discovery tool: it asks Google for keywords related to\nthe seeds you provide. It does NOT list the keywords already present in an\naccount - for that, use the `search` tool on the `ad_group_criterion`\nresource.\n\n### Designing a landing page or ad copy\nThis is the primary use case. When researching keywords for a page that is\nstill being designed, seed with 3-10 candidate keywords derived from the\npage's topic and copy themes; `page_url` is optional and is most useful for\nanalyzing a competitor's page or an existing draft. Call this tool\niteratively as the copy themes evolve, then shortlist the best ideas and\npass them to `generate_keyword_historical_metrics` for detail, and to\n`generate_keyword_forecast_metrics` to project clicks and cost.\n\nThe Keyword Planner allows about one request per second per customer;\ncalls are spaced out automatically, so prefer fewer, broader calls.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -1103,7 +1103,7 @@
           },
           "geo_target_constants": {
             "default": [],
-            "description": "Locations to report volumes for, either ids or\nfull resource names (\"21137\" or \"geoTargetConstants/21137\"). Use\n`suggest_geo_target_constants` to resolve a place name into an id.",
+            "description": "Up to 10 locations to report volumes for, either\nids or full resource names (\"21137\" or \"geoTargetConstants/21137\").\nUse `suggest_geo_target_constants` to resolve a place name into an\nid.",
             "items": {
               "type": "string"
             },
@@ -1126,7 +1126,7 @@
           },
           "keywords": {
             "default": [],
-            "description": "Seed keywords or phrases to find related ideas for.",
+            "description": "Seed keywords or phrases to find related ideas for, at most\n20.",
             "items": {
               "type": "string"
             },

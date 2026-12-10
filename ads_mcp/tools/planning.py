@@ -21,13 +21,16 @@ module creates or modifies anything in the Google Ads account.
 """
 
 import datetime
-from typing import Any, Dict, List
+import threading
+import time
+from typing import Any, Callable, Dict, List
 
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 import ads_mcp.utils as utils
+from google.ads.googleads.client import GoogleAdsClient
 from google.ads.googleads.errors import GoogleAdsException
 
 planning_mcp = FastMCP("planning")
@@ -36,6 +39,39 @@ planning_mcp = FastMCP("planning")
 # single page is fetched and then sorted/truncated locally, so `limit` is the
 # only knob callers need.
 _MAX_PAGE_SIZE = 10000
+
+# Request limits documented on the v25/v26 request messages. Checking them up
+# front turns an opaque API error into an actionable message.
+_MAX_SEED_KEYWORDS = 20
+_MAX_GEO_TARGETS = 10
+_MAX_HISTORICAL_KEYWORDS = 10000
+
+# Keyword planning methods are limited to 1 request per second per customer
+# id (https://developers.google.com/google-ads/api/docs/best-practices/quotas).
+# Calls are spaced out locally so an agent iterating quickly does not trip it,
+# and short-lived quota errors are retried.
+_MIN_SECONDS_BETWEEN_CALLS = 1.0
+_MAX_ATTEMPTS = 3
+# Retry delays longer than this mean a longer-term quota (e.g. the daily
+# operation limit) is exhausted; waiting inside a tool call would not help.
+_MAX_RETRY_DELAY_SECONDS = 10.0
+_RETRYABLE_QUOTA_ERRORS = (
+    "RESOURCE_TEMPORARILY_EXHAUSTED",
+    "RESOURCE_EXHAUSTED",
+)
+
+# The forecast start date must be in the future in the *account's* time zone,
+# which can be up to a day ahead of the server's clock. Defaulting to two days
+# out keeps the default valid for every account.
+_DEFAULT_FORECAST_START_OFFSET_DAYS = 2
+_DEFAULT_FORECAST_LENGTH_DAYS = 30
+
+# Indirections so tests can control time without patching the time module.
+_sleep: Callable[[float], None] = time.sleep
+_monotonic: Callable[[], float] = time.monotonic
+
+_throttle_lock = threading.Lock()
+_next_call_at: Dict[str, float] = {}
 
 # MonthOfYear enum values are offset (UNSPECIFIED=0, UNKNOWN=1, JANUARY=2), so
 # calendar month numbers must never be used as enum values directly. This
@@ -55,6 +91,15 @@ _MONTH_NAMES = (
     "DECEMBER",
 )
 
+# The forecast metrics the API can return, and when each one is populated.
+_FORECAST_METRICS = (
+    "clicks",
+    "cost_micros",
+    "average_cpc_micros",
+    "conversions",
+    "average_cpa_micros",
+)
+
 # The common language criterion ids quoted in the tool docstrings below were
 # verified against
 # https://developers.google.com/google-ads/api/data/codes-formats.
@@ -63,6 +108,72 @@ _MONTH_NAMES = (
 def _raise_tool_error(ex: GoogleAdsException) -> None:
     """Converts a GoogleAdsException into a ToolError and raises it."""
     raise ToolError(utils.format_google_ads_error(ex)) from ex
+
+
+def _throttle(customer_id: str) -> None:
+    """Waits until a planning call for ``customer_id`` is within the quota.
+
+    Each caller reserves the next free slot under the lock and then sleeps
+    outside it, so concurrent calls for the same customer are spaced out
+    rather than all firing at once.
+    """
+    with _throttle_lock:
+        now = _monotonic()
+        slot = max(now, _next_call_at.get(customer_id, now))
+        _next_call_at[customer_id] = slot + _MIN_SECONDS_BETWEEN_CALLS
+    wait = slot - now
+    if wait > 0:
+        _sleep(wait)
+
+
+def _quota_retry_delay(ex: GoogleAdsException, attempt: int) -> float | None:
+    """Returns how long to wait before retrying, or None if not retryable.
+
+    Only quota errors are retried. The API's suggested ``retry_delay`` is used
+    when present; otherwise the delay backs off exponentially.
+    """
+    for error in getattr(ex.failure, "errors", []):
+        try:
+            quota_error = error.error_code.quota_error
+            name = getattr(quota_error, "name", None)
+        except AttributeError:
+            continue
+        if name not in _RETRYABLE_QUOTA_ERRORS:
+            continue
+
+        try:
+            suggested = error.details.quota_error_details.retry_delay
+            seconds = suggested.total_seconds()
+        except AttributeError:
+            seconds = 0.0
+        return seconds if seconds > 0 else float(2 ** (attempt - 1))
+    return None
+
+
+def _call_planning_method(
+    method: Callable[..., Any], customer_id: str, request: Any
+) -> Any:
+    """Calls a KeywordPlanIdeaService method with throttling and retries."""
+    for attempt in range(1, _MAX_ATTEMPTS + 1):
+        _throttle(customer_id)
+        try:
+            return method(request=request)
+        except GoogleAdsException as ex:
+            delay = _quota_retry_delay(ex, attempt)
+            if delay is None or attempt == _MAX_ATTEMPTS:
+                _raise_tool_error(ex)
+            if delay > _MAX_RETRY_DELAY_SECONDS:
+                raise ToolError(
+                    f"{utils.format_google_ads_error(ex)}\n"
+                    "The Keyword Planner quota is exhausted. Google asks to "
+                    f"wait {delay:.0f} seconds before retrying."
+                ) from ex
+            utils.logger.debug(
+                "ads_mcp.planning quota error, retrying in %.1fs (attempt %s)",
+                delay,
+                attempt,
+            )
+            _sleep(delay)
 
 
 def _normalize_resource(value: str, prefix: str) -> str:
@@ -78,16 +189,34 @@ def _normalize_resource(value: str, prefix: str) -> str:
 
 
 def _normalize_geo_targets(geo_target_constants: List[str]) -> List[str]:
-    """Normalizes each geo target constant id into a resource name."""
-    return [
-        _normalize_resource(geo, "geoTargetConstants")
-        for geo in geo_target_constants
-    ]
+    """Normalizes geo target ids into unique resource names, in order.
+
+    Raises a ToolError if more locations are given than the API accepts.
+    """
+    normalized = list(
+        dict.fromkeys(
+            _normalize_resource(geo, "geoTargetConstants")
+            for geo in geo_target_constants
+        )
+    )
+    if len(normalized) > _MAX_GEO_TARGETS:
+        raise ToolError(
+            f"At most {_MAX_GEO_TARGETS} `geo_target_constants` are allowed "
+            f"per request; got {len(normalized)}. Split the locations across "
+            "several calls."
+        )
+    return normalized
 
 
-def _enum_value(type_name: str, enum_name: str, value: str, param: str):
+def _enum_value(
+    client: GoogleAdsClient,
+    type_name: str,
+    enum_name: str,
+    value: str,
+    param: str,
+):
     """Looks up an enum member by name, raising ToolError if it is invalid."""
-    enum_type = getattr(utils.get_googleads_type(type_name), enum_name)
+    enum_type = getattr(client.get_type(type_name), enum_name)
     try:
         return enum_type[value.strip().upper()]
     except KeyError:
@@ -101,7 +230,7 @@ def _enum_value(type_name: str, enum_name: str, value: str, param: str):
         )
 
 
-def _set_year_month(msg, value: str, param: str) -> None:
+def _set_year_month(client: GoogleAdsClient, msg, value: str, param: str):
     """Populates a YearMonth message from a ``"YYYY-MM"`` string."""
     parts = value.strip().split("-")
     month = 0
@@ -117,10 +246,19 @@ def _set_year_month(msg, value: str, param: str) -> None:
             f"Invalid {param} '{value}'. Expected the format 'YYYY-MM'."
         )
 
-    month_enum = utils.get_googleads_type("MonthOfYearEnum").MonthOfYear
+    month_enum = client.get_type("MonthOfYearEnum").MonthOfYear
     # Look the month up by name: the enum values are offset from the calendar
     # month numbers (JANUARY is 2, not 1).
     msg.month = month_enum[_MONTH_NAMES[month - 1]]
+
+
+def _optional(msg, field: str) -> Any:
+    """Returns an optional proto field's value, or None when it is unset.
+
+    Unset optional fields would otherwise read as 0, which is
+    indistinguishable from a real zero (e.g. "no data" vs "no searches").
+    """
+    return getattr(msg, field) if field in msg else None
 
 
 def _format_monthly_volumes(monthly_search_volumes) -> Dict[str, int]:
@@ -141,17 +279,29 @@ def _format_keyword_metrics(
     include_monthly_search_volumes: bool = False,
     include_average_cpc: bool = False,
 ) -> Dict[str, Any]:
-    """Shapes a KeywordPlanHistoricalMetrics message into a plain dict."""
+    """Shapes a KeywordPlanHistoricalMetrics message into a plain dict.
+
+    Metrics the API did not return are reported as None rather than 0.
+    """
+    competition = metrics.competition.name
     formatted: Dict[str, Any] = {
-        "avg_monthly_searches": metrics.avg_monthly_searches,
-        "competition": metrics.competition.name,
-        "competition_index": metrics.competition_index,
-        "low_top_of_page_bid_micros": metrics.low_top_of_page_bid_micros,
-        "high_top_of_page_bid_micros": metrics.high_top_of_page_bid_micros,
+        "avg_monthly_searches": _optional(metrics, "avg_monthly_searches"),
+        "competition": (
+            None if competition in ("UNSPECIFIED", "UNKNOWN") else competition
+        ),
+        "competition_index": _optional(metrics, "competition_index"),
+        "low_top_of_page_bid_micros": _optional(
+            metrics, "low_top_of_page_bid_micros"
+        ),
+        "high_top_of_page_bid_micros": _optional(
+            metrics, "high_top_of_page_bid_micros"
+        ),
     }
 
     if include_average_cpc:
-        formatted["average_cpc_micros"] = metrics.average_cpc_micros
+        formatted["average_cpc_micros"] = _optional(
+            metrics, "average_cpc_micros"
+        )
 
     if include_monthly_search_volumes:
         formatted["monthly_search_volumes"] = _format_monthly_volumes(
@@ -248,10 +398,14 @@ def generate_keyword_ideas(
     pass them to `generate_keyword_historical_metrics` for detail, and to
     `generate_keyword_forecast_metrics` to project clicks and cost.
 
+    The Keyword Planner allows about one request per second per customer;
+    calls are spaced out automatically, so prefer fewer, broader calls.
+
     Args:
         customer_id: The id of the customer. Punctuation is stripped, so
           123-456-7890 and 1234567890 are equivalent.
-        keywords: Seed keywords or phrases to find related ideas for.
+        keywords: Seed keywords or phrases to find related ideas for, at most
+          20.
         page_url: A specific page URL to derive ideas from. May be combined
           with `keywords`.
         site: A whole domain to derive ideas from. Cannot be combined with
@@ -263,9 +417,10 @@ def generate_keyword_ideas(
           (simplified), 1019=Arabic, 1031=Russian, 1040=Vietnamese. For any
           other language, use the `search` tool on the `language_constant`
           resource to look up its id.
-        geo_target_constants: Locations to report volumes for, either ids or
-          full resource names ("21137" or "geoTargetConstants/21137"). Use
-          `suggest_geo_target_constants` to resolve a place name into an id.
+        geo_target_constants: Up to 10 locations to report volumes for, either
+          ids or full resource names ("21137" or "geoTargetConstants/21137").
+          Use `suggest_geo_target_constants` to resolve a place name into an
+          id.
         keyword_plan_network: GOOGLE_SEARCH or GOOGLE_SEARCH_AND_PARTNERS.
         include_adult_keywords: Whether adult keywords may be returned.
         include_monthly_search_volumes: Adds a month-by-month search volume
@@ -278,11 +433,14 @@ def generate_keyword_ideas(
           login-customer-id header.
 
     Returns:
-        A dict with `total_ideas` (how many ideas the API returned),
+        A dict with `total_ideas` (how many ideas the API reports in total),
+        `fetched_ideas` (how many were fetched and ranked - at most 10,000),
         `returned_ideas` (how many are included after applying `limit`) and
         `ideas`, a list of dicts with the keyword text, average monthly
         searches, competition level and index, and top-of-page bid estimates
-        in micros (1,000,000 micros = one unit of the account currency).
+        in micros (1,000,000 micros = one unit of the account currency). A
+        metric is null when Google has no data for it, which is common for
+        low-volume keywords; null is not the same as zero.
     """
     if site and (keywords or page_url):
         raise ToolError(
@@ -295,11 +453,23 @@ def generate_keyword_ideas(
             "Provide at least one seed: `keywords`, `page_url` or `site`."
         )
 
-    request = utils.get_googleads_type("GenerateKeywordIdeasRequest")
+    if len(keywords) > _MAX_SEED_KEYWORDS:
+        raise ToolError(
+            f"At most {_MAX_SEED_KEYWORDS} seed `keywords` are allowed per "
+            f"request; got {len(keywords)}. Use the strongest seeds, or split "
+            "them across several calls."
+        )
+
+    geo_targets = _normalize_geo_targets(geo_target_constants)
+
+    client = utils.get_googleads_client(login_customer_id=login_customer_id)
+
+    request = client.get_type("GenerateKeywordIdeasRequest")
     request.customer_id = utils.clean_customer_id(customer_id)
     request.include_adult_keywords = include_adult_keywords
     request.page_size = _MAX_PAGE_SIZE
     request.keyword_plan_network = _enum_value(
+        client,
         "KeywordPlanNetworkEnum",
         "KeywordPlanNetwork",
         keyword_plan_network,
@@ -309,10 +479,7 @@ def generate_keyword_ideas(
     if language:
         request.language = _normalize_resource(language, "languageConstants")
 
-    if geo_target_constants:
-        request.geo_target_constants.extend(
-            _normalize_geo_targets(geo_target_constants)
-        )
+    request.geo_target_constants.extend(geo_targets)
 
     # Exactly one seed may be set; the API models these as a oneof.
     if keywords and page_url:
@@ -325,8 +492,8 @@ def generate_keyword_ideas(
     else:
         request.site_seed.site = site
 
-    service = utils.get_googleads_service(
-        "KeywordPlanIdeaService", login_customer_id=login_customer_id
+    service = utils.get_googleads_service_from_client(
+        client, "KeywordPlanIdeaService"
     )
 
     utils.logger.debug(
@@ -335,18 +502,20 @@ def generate_keyword_ideas(
         limit,
     )
 
-    try:
-        response = service.generate_keyword_ideas(request=request)
-        # Reading `results` off the pager uses only the page already fetched;
-        # iterating the pager would silently request further pages.
-        results = list(response.results)
-    except GoogleAdsException as ex:
-        _raise_tool_error(ex)
-
-    results.sort(
-        key=lambda result: result.keyword_idea_metrics.avg_monthly_searches,
-        reverse=True,
+    response = _call_planning_method(
+        service.generate_keyword_ideas, request.customer_id, request
     )
+    # Reading `results` off the pager uses only the page already fetched;
+    # iterating the pager would silently request further pages.
+    results = list(response.results)
+
+    def _volume(result) -> int:
+        searches = _optional(
+            result.keyword_idea_metrics, "avg_monthly_searches"
+        )
+        return -1 if searches is None else searches
+
+    results.sort(key=_volume, reverse=True)
 
     ideas = [
         {
@@ -360,7 +529,8 @@ def generate_keyword_ideas(
     ]
 
     return {
-        "total_ideas": len(results),
+        "total_ideas": max(response.total_size, len(results)),
+        "fetched_ideas": len(results),
         "returned_ideas": len(ideas),
         "ideas": ideas,
     }
@@ -394,7 +564,7 @@ def generate_keyword_historical_metrics(
     Args:
         customer_id: The id of the customer. Punctuation is stripped, so
           123-456-7890 and 1234567890 are equivalent.
-        keywords: The keywords or phrases to look up.
+        keywords: The keywords or phrases to look up, at most 10,000.
         language: Language constant to restrict metrics to, either an id or a
           full resource name ("1000" or "languageConstants/1000"). Common ids:
           1000=English, 1001=German, 1002=French, 1003=Spanish, 1004=Italian,
@@ -402,14 +572,16 @@ def generate_keyword_historical_metrics(
           (simplified), 1019=Arabic, 1031=Russian, 1040=Vietnamese. For any
           other language, use the `search` tool on the `language_constant`
           resource to look up its id.
-        geo_target_constants: Locations to report volumes for, either ids or
-          full resource names ("21137" or "geoTargetConstants/21137"). Use
-          `suggest_geo_target_constants` to resolve a place name into an id.
+        geo_target_constants: Up to 10 locations to report volumes for, either
+          ids or full resource names ("21137" or "geoTargetConstants/21137").
+          Use `suggest_geo_target_constants` to resolve a place name into an
+          id.
         keyword_plan_network: GOOGLE_SEARCH or GOOGLE_SEARCH_AND_PARTNERS.
         include_adult_keywords: Whether adult keywords may be returned.
         start_year_month: First month of the historical window, "YYYY-MM".
           Must be supplied together with `end_year_month`. Defaults to the
-          API's own window (roughly the last 12 months) when omitted.
+          API's own window (the last 12 months) when omitted. Data goes back
+          at most 4 years.
         end_year_month: Last month of the historical window, "YYYY-MM".
         include_average_cpc: Whether to include the average CPC per keyword.
         include_monthly_search_volumes: Adds a month-by-month search volume
@@ -422,9 +594,17 @@ def generate_keyword_historical_metrics(
         it, average monthly searches, competition level and index, top-of-page
         bid estimates and (when requested) average CPC. All monetary values
         are in micros (1,000,000 micros = one unit of the account currency).
+        A metric is null when Google has no data for it; null is not the same
+        as zero.
     """
     if not keywords:
         raise ToolError("`keywords` must contain at least one keyword.")
+
+    if len(keywords) > _MAX_HISTORICAL_KEYWORDS:
+        raise ToolError(
+            f"At most {_MAX_HISTORICAL_KEYWORDS} `keywords` are allowed per "
+            f"request; got {len(keywords)}. Split them across several calls."
+        )
 
     if bool(start_year_month) != bool(end_year_month):
         raise ToolError(
@@ -432,13 +612,16 @@ def generate_keyword_historical_metrics(
             "or both omitted."
         )
 
-    request = utils.get_googleads_type(
-        "GenerateKeywordHistoricalMetricsRequest"
-    )
+    geo_targets = _normalize_geo_targets(geo_target_constants)
+
+    client = utils.get_googleads_client(login_customer_id=login_customer_id)
+
+    request = client.get_type("GenerateKeywordHistoricalMetricsRequest")
     request.customer_id = utils.clean_customer_id(customer_id)
     request.keywords.extend(keywords)
     request.include_adult_keywords = include_adult_keywords
     request.keyword_plan_network = _enum_value(
+        client,
         "KeywordPlanNetworkEnum",
         "KeywordPlanNetwork",
         keyword_plan_network,
@@ -449,20 +632,19 @@ def generate_keyword_historical_metrics(
     if language:
         request.language = _normalize_resource(language, "languageConstants")
 
-    if geo_target_constants:
-        request.geo_target_constants.extend(
-            _normalize_geo_targets(geo_target_constants)
-        )
+    request.geo_target_constants.extend(geo_targets)
 
     if start_year_month and end_year_month:
         year_month_range = request.historical_metrics_options.year_month_range
         _set_year_month(
-            year_month_range.start, start_year_month, "start_year_month"
+            client, year_month_range.start, start_year_month, "start_year_month"
         )
-        _set_year_month(year_month_range.end, end_year_month, "end_year_month")
+        _set_year_month(
+            client, year_month_range.end, end_year_month, "end_year_month"
+        )
 
-    service = utils.get_googleads_service(
-        "KeywordPlanIdeaService", login_customer_id=login_customer_id
+    service = utils.get_googleads_service_from_client(
+        client, "KeywordPlanIdeaService"
     )
 
     utils.logger.debug(
@@ -472,10 +654,11 @@ def generate_keyword_historical_metrics(
         len(keywords),
     )
 
-    try:
-        response = service.generate_keyword_historical_metrics(request=request)
-    except GoogleAdsException as ex:
-        _raise_tool_error(ex)
+    response = _call_planning_method(
+        service.generate_keyword_historical_metrics,
+        request.customer_id,
+        request,
+    )
 
     metrics = []
     for result in response.results:
@@ -516,7 +699,9 @@ def generate_keyword_forecast_metrics(
     after shortlisting keywords to sanity-check whether a proposed budget can
     buy meaningful traffic.
 
-    The forecast covers clicks, cost, average CPC, conversions and average CPA.
+    Which metrics come back depends on the bidding strategy: MAXIMIZE_CLICKS
+    and MANUAL_CPC forecast clicks (and average CPC); MAXIMIZE_CONVERSIONS
+    forecasts conversions (and average CPA). Cost is forecast for all three.
     Impressions and CTR are not available from this API method.
 
     Args:
@@ -529,7 +714,8 @@ def generate_keyword_forecast_metrics(
         daily_budget_micros: Daily spend target in micros. Required for
           MAXIMIZE_CLICKS and MAXIMIZE_CONVERSIONS, optional for MANUAL_CPC.
           1,000,000 micros = one unit of the account currency, so a $50/day
-          budget is 50000000.
+          budget is 50000000. The API enforces a minimum and reports it in
+          the error if the budget is too low.
         max_cpc_bid_micros: Maximum CPC bid in micros. Required for MANUAL_CPC;
           for MAXIMIZE_CLICKS it is an optional bid ceiling, and it is ignored
           for MAXIMIZE_CONVERSIONS.
@@ -540,42 +726,57 @@ def generate_keyword_forecast_metrics(
           (simplified), 1019=Arabic, 1031=Russian, 1040=Vietnamese. For any
           other language, use the `search` tool on the `language_constant`
           resource to look up its id.
-        geo_target_constants: Locations to forecast for, either ids or full
-          resource names ("21137" or "geoTargetConstants/21137"). Use
+        geo_target_constants: Up to 10 locations to forecast for, either ids
+          or full resource names ("21137" or "geoTargetConstants/21137"). Use
           `suggest_geo_target_constants` to resolve a place name into an id.
-        start_date: First day of the forecast period, "YYYY-MM-DD". Defaults
-          to tomorrow. Must be in the future.
-        end_date: Last day of the forecast period, "YYYY-MM-DD". Defaults to
-          30 days after the start date.
+        start_date: First day of the forecast period, "YYYY-MM-DD". Must be in
+          the future in the account's time zone. Defaults to two days from
+          today, which is valid for every time zone.
+        end_date: Last day of the forecast period, "YYYY-MM-DD", within one
+          year from today. Defaults to 30 days after the start date.
         currency_code: Three-letter currency code for the returned monetary
           values, for example "USD". Defaults to the account currency.
         login_customer_id: Optional manager customer ID to use as the
           login-customer-id header.
 
     Returns:
-        A dict with the `forecast_period` used and the campaign-level totals:
-        clicks, cost_micros, average_cpc_micros, conversions and
-        average_cpa_micros.
+        A dict with the `forecast_period` used and the campaign-level totals
+        the API returned (from clicks, cost_micros, average_cpc_micros,
+        conversions and average_cpa_micros). Metrics the API did not forecast
+        for this bidding strategy are omitted and listed in
+        `unavailable_metrics`; they are not zero.
     """
     if not keywords:
         raise ToolError("`keywords` must contain at least one keyword.")
 
+    geo_targets = _normalize_geo_targets(geo_target_constants)
+
+    if not start_date:
+        start = datetime.date.today() + datetime.timedelta(
+            days=_DEFAULT_FORECAST_START_OFFSET_DAYS
+        )
+        start_date = start.isoformat()
+
+    if not end_date:
+        end_date = _add_days(
+            start_date, _DEFAULT_FORECAST_LENGTH_DAYS, "start_date"
+        )
+
+    client = utils.get_googleads_client(login_customer_id=login_customer_id)
+
     match_type_enum = _enum_value(
-        "KeywordMatchTypeEnum", "KeywordMatchType", match_type, "match_type"
+        client,
+        "KeywordMatchTypeEnum",
+        "KeywordMatchType",
+        match_type,
+        "match_type",
     )
 
-    request = utils.get_googleads_type("GenerateKeywordForecastMetricsRequest")
+    request = client.get_type("GenerateKeywordForecastMetricsRequest")
     request.customer_id = utils.clean_customer_id(customer_id)
 
     if currency_code:
         request.currency_code = currency_code
-
-    if not start_date:
-        start = datetime.date.today() + datetime.timedelta(days=1)
-        start_date = start.isoformat()
-
-    if not end_date:
-        end_date = _add_days(start_date, 30, "start_date")
 
     request.forecast_period.start_date = start_date
     request.forecast_period.end_date = end_date
@@ -587,10 +788,7 @@ def generate_keyword_forecast_metrics(
             _normalize_resource(language, "languageConstants")
         )
 
-    if geo_target_constants:
-        campaign.geo_target_constants.extend(
-            _normalize_geo_targets(geo_target_constants)
-        )
+    campaign.geo_target_constants.extend(geo_targets)
 
     _set_bidding_strategy(
         campaign.bidding_strategy,
@@ -599,19 +797,19 @@ def generate_keyword_forecast_metrics(
         max_cpc_bid_micros,
     )
 
-    # v25's CampaignToForecast has no per-ad-group bids or negatives, and the
+    # CampaignToForecast has no per-ad-group bids or negatives, and the
     # response only carries campaign-level totals, so splitting the keywords
     # across several ad groups would not change anything observable.
-    ad_group = utils.get_googleads_type("ForecastAdGroup")
+    ad_group = client.get_type("ForecastAdGroup")
     for keyword in keywords:
-        keyword_info = utils.get_googleads_type("KeywordInfo")
+        keyword_info = client.get_type("KeywordInfo")
         keyword_info.text = keyword
         keyword_info.match_type = match_type_enum
         ad_group.keywords.append(keyword_info)
     campaign.ad_groups.append(ad_group)
 
-    service = utils.get_googleads_service(
-        "KeywordPlanIdeaService", login_customer_id=login_customer_id
+    service = utils.get_googleads_service_from_client(
+        client, "KeywordPlanIdeaService"
     )
 
     utils.logger.debug(
@@ -623,20 +821,26 @@ def generate_keyword_forecast_metrics(
         end_date,
     )
 
-    try:
-        response = service.generate_keyword_forecast_metrics(request=request)
-    except GoogleAdsException as ex:
-        _raise_tool_error(ex)
+    response = _call_planning_method(
+        service.generate_keyword_forecast_metrics,
+        request.customer_id,
+        request,
+    )
 
     forecast = response.campaign_forecast_metrics
-    return {
+    result: Dict[str, Any] = {
         "forecast_period": {"start_date": start_date, "end_date": end_date},
-        "clicks": forecast.clicks,
-        "cost_micros": forecast.cost_micros,
-        "average_cpc_micros": forecast.average_cpc_micros,
-        "conversions": forecast.conversions,
-        "average_cpa_micros": forecast.average_cpa_micros,
     }
+    unavailable = []
+    for metric in _FORECAST_METRICS:
+        value = _optional(forecast, metric)
+        if value is None:
+            unavailable.append(metric)
+        else:
+            result[metric] = value
+    if unavailable:
+        result["unavailable_metrics"] = unavailable
+    return result
 
 
 @planning_mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
@@ -675,7 +879,9 @@ def suggest_geo_target_constants(
             "`location_names` must contain at least one location name."
         )
 
-    request = utils.get_googleads_type("SuggestGeoTargetConstantsRequest")
+    client = utils.get_googleads_client()
+
+    request = client.get_type("SuggestGeoTargetConstantsRequest")
     request.location_names.names.extend(location_names)
 
     if locale:
@@ -684,7 +890,9 @@ def suggest_geo_target_constants(
     if country_code:
         request.country_code = country_code
 
-    service = utils.get_googleads_service("GeoTargetConstantService")
+    service = utils.get_googleads_service_from_client(
+        client, "GeoTargetConstantService"
+    )
 
     utils.logger.debug(
         "ads_mcp.planning.suggest_geo_target_constants location_names=%s",

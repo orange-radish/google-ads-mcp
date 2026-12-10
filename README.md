@@ -176,7 +176,13 @@ By default, tools are mounted with their category namespace prefix (`<namespace>
 
 #### Keyword planning access requirements
 
-The `planning` tools call `KeywordPlanIdeaService`, which needs a developer token with at least [Basic access](https://developers.google.com/google-ads/api/docs/access-levels). **Explorer access is not enough**: it is the level granted automatically when you first apply, and it blocks `KeywordPlanIdeaService` against production accounts. Test-level tokens are limited to test accounts, which return little or no planning data. Apply to upgrade the token to Basic before using these tools on a real account.
+The `planning` tools call the Keyword Planner (`KeywordPlanIdeaService`), which requires the Google Cloud project behind your credentials to have at least **Basic** [access level](https://developers.google.com/google-ads/api/docs/api-policy/access-levels). Since developer tokens were [sunset on September 9, 2026](https://developers.google.com/google-ads/api/docs/api-policy/developer-token), access levels belong to the Cloud project that owns the OAuth client (or service account) used to authenticate, not to a developer token.
+
+- **Test** access (granted when you enable the API) only works against test accounts; calls to production accounts fail with `CLOUD_PROJECT_NOT_APPROVED_FOR_PRODUCTION`.
+- **Explorer** access is not enough: it explicitly excludes planning services such as `KeywordPlanIdeaService`.
+- **Basic** access works against production accounts. Apply from the [Google Ads API Overview page](https://console.cloud.google.com/google/ads-apis/overview) in the Cloud console; brand verification of the Cloud project is a prerequisite.
+
+Keyword planning requests are limited to [1 request per second per customer ID](https://developers.google.com/google-ads/api/docs/best-practices/quotas). The `planning` tools space out calls for the same customer automatically and retry short-lived quota errors.
 
 ### Available Resources
 

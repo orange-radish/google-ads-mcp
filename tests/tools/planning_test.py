@@ -22,17 +22,17 @@ from fastmcp.exceptions import ToolError
 
 from ads_mcp.tools import planning
 
-from google.ads.googleads.v25.common.types import criteria
-from google.ads.googleads.v25.common.types import keyword_plan_common
-from google.ads.googleads.v25.enums.types import keyword_match_type
-from google.ads.googleads.v25.enums.types import keyword_plan_competition_level
-from google.ads.googleads.v25.enums.types import keyword_plan_network
-from google.ads.googleads.v25.enums.types import month_of_year
-from google.ads.googleads.v25.services.types import geo_target_constant_service
-from google.ads.googleads.v25.services.types import keyword_plan_idea_service
-from google.ads.googleads.v25.resources.types import geo_target_constant
+from google.ads.googleads.v26.common.types import criteria
+from google.ads.googleads.v26.common.types import keyword_plan_common
+from google.ads.googleads.v26.enums.types import keyword_match_type
+from google.ads.googleads.v26.enums.types import keyword_plan_competition_level
+from google.ads.googleads.v26.enums.types import keyword_plan_network
+from google.ads.googleads.v26.enums.types import month_of_year
+from google.ads.googleads.v26.services.types import geo_target_constant_service
+from google.ads.googleads.v26.services.types import keyword_plan_idea_service
+from google.ads.googleads.v26.resources.types import geo_target_constant
 
-# Real v25 types, so that request construction in the tools is genuinely
+# Real v26 types (the library's default version), so that request construction in the tools is genuinely
 # exercised rather than being absorbed by a MagicMock.
 _TYPES = {
     "GenerateKeywordIdeasRequest": (
@@ -63,7 +63,7 @@ _NETWORK = keyword_plan_network.KeywordPlanNetworkEnum.KeywordPlanNetwork
 
 
 def _fake_get_type(type_name):
-    """Stands in for `utils.get_googleads_type`, returning real v25 types."""
+    """Stands in for `GoogleAdsClient.get_type`, returning real v26 types."""
     return _TYPES[type_name]()
 
 
@@ -104,23 +104,76 @@ def _google_ads_exception(message="Invalid argument"):
     return exception
 
 
+def _quota_exception(
+    retry_seconds=None, quota_error_name="RESOURCE_TEMPORARILY_EXHAUSTED"
+):
+    """Builds a GoogleAdsException for a Keyword Planner quota error."""
+    from google.ads.googleads.errors import GoogleAdsException
+    from google.ads.googleads.v26.errors.types import errors as ads_errors
+    from google.ads.googleads.v26.errors.types import quota_error
+
+    details = ads_errors.ErrorDetails()
+    if retry_seconds is not None:
+        details.quota_error_details.retry_delay = datetime.timedelta(
+            seconds=retry_seconds
+        )
+    failure = ads_errors.GoogleAdsFailure(
+        errors=[
+            ads_errors.GoogleAdsError(
+                error_code=ads_errors.ErrorCode(
+                    quota_error=quota_error.QuotaErrorEnum.QuotaError[
+                        quota_error_name
+                    ]
+                ),
+                message="Too many requests",
+                details=details,
+            )
+        ]
+    )
+    exception = GoogleAdsException(
+        MagicMock(), MagicMock(), failure, "req-quota"
+    )
+    return exception
+
+
 class PlanningToolsTestCase(unittest.TestCase):
     """Base class wiring up the shared type/service patches."""
 
     def setUp(self):
         super().setUp()
         self.service = MagicMock()
+        self.client = MagicMock()
+        self.client.get_type.side_effect = _fake_get_type
 
-        type_patcher = patch(
-            "ads_mcp.utils.get_googleads_type", side_effect=_fake_get_type
+        client_patcher = patch(
+            "ads_mcp.utils.get_googleads_client", return_value=self.client
         )
         service_patcher = patch(
-            "ads_mcp.utils.get_googleads_service", return_value=self.service
+            "ads_mcp.utils.get_googleads_service_from_client",
+            return_value=self.service,
         )
-        self.mock_get_type = type_patcher.start()
+        self.mock_get_client = client_patcher.start()
         self.mock_get_service = service_patcher.start()
-        self.addCleanup(type_patcher.stop)
+        self.addCleanup(client_patcher.stop)
         self.addCleanup(service_patcher.stop)
+
+        # A fake clock: sleeping advances it, so throttling and retries are
+        # observable without slowing the tests down.
+        self.now = 1000.0
+        self.sleeps = []
+
+        def fake_sleep(seconds):
+            self.sleeps.append(seconds)
+            self.now += seconds
+
+        time_patchers = [
+            patch.object(planning, "_sleep", side_effect=fake_sleep),
+            patch.object(planning, "_monotonic", side_effect=lambda: self.now),
+            patch.dict(planning._next_call_at, clear=True),
+        ]
+        for patcher in time_patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def ideas_request(self):
         """Returns the request the tool passed to generate_keyword_ideas."""
@@ -355,6 +408,7 @@ class TestGenerateKeywordIdeas(PlanningToolsTestCase):
         """The pager is read by attribute so no extra pages are requested."""
         pager = MagicMock()
         pager.results = [_idea("wills", 900)]
+        pager.total_size = 1
         pager.__iter__ = MagicMock(
             side_effect=AssertionError("pager must not be iterated")
         )
@@ -583,7 +637,7 @@ class TestGenerateKeywordForecastMetrics(PlanningToolsTestCase):
         self.assertIn("Invalid match_type", str(context.exception))
 
     def test_default_forecast_period(self):
-        """The period defaults to tomorrow through 30 days later."""
+        """The period defaults to two days out through 30 days later."""
         self.set_forecast_response(clicks=1.0)
 
         result = planning.generate_keyword_forecast_metrics(
@@ -592,7 +646,7 @@ class TestGenerateKeywordForecastMetrics(PlanningToolsTestCase):
             daily_budget_micros=50_000_000,
         )
 
-        expected_start = datetime.date.today() + datetime.timedelta(days=1)
+        expected_start = datetime.date.today() + datetime.timedelta(days=2)
         expected_end = expected_start + datetime.timedelta(days=30)
 
         forecast_period = self.forecast_request().forecast_period
@@ -950,24 +1004,298 @@ class TestCustomerIdHandling(PlanningToolsTestCase):
                     self.assertEqual(get_request().customer_id, "1234567890")
 
     def test_login_customer_id_passed_to_service(self):
-        """login_customer_id is forwarded when building the service client."""
+        """login_customer_id is forwarded when building the client."""
         for call, get_request in self._calls():
             with self.subTest(call=get_request):
-                self.mock_get_service.reset_mock()
+                self.mock_get_client.reset_mock()
                 call(customer_id="1234567890", login_customer_id="9876543210")
-                self.mock_get_service.assert_called_once_with(
-                    "KeywordPlanIdeaService", login_customer_id="9876543210"
+                self.mock_get_client.assert_called_once_with(
+                    login_customer_id="9876543210"
+                )
+                self.mock_get_service.assert_called_with(
+                    self.client, "KeywordPlanIdeaService"
                 )
 
     def test_login_customer_id_defaults_to_none(self):
         """Without login_customer_id, None is passed so env vars still apply."""
         for call, get_request in self._calls():
             with self.subTest(call=get_request):
-                self.mock_get_service.reset_mock()
+                self.mock_get_client.reset_mock()
                 call(customer_id="1234567890")
-                self.mock_get_service.assert_called_once_with(
-                    "KeywordPlanIdeaService", login_customer_id=None
+                self.mock_get_client.assert_called_once_with(
+                    login_customer_id=None
                 )
+
+
+class TestMissingMetrics(PlanningToolsTestCase):
+    """Metrics the API did not return are reported as None, not 0."""
+
+    def test_idea_without_metrics_reports_none_and_sorts_last(self):
+        empty = keyword_plan_idea_service.GenerateKeywordIdeaResult(
+            text="no data",
+            keyword_idea_metrics=keyword_plan_common.KeywordPlanHistoricalMetrics(),
+        )
+        self.set_ideas_response([empty, _idea("some", 10)])
+
+        result = planning.generate_keyword_ideas(
+            customer_id="1234567890", keywords=["wills"]
+        )
+
+        self.assertEqual(
+            [idea["text"] for idea in result["ideas"]], ["some", "no data"]
+        )
+        self.assertEqual(
+            result["ideas"][1],
+            {
+                "text": "no data",
+                "avg_monthly_searches": None,
+                "competition": None,
+                "competition_index": None,
+                "low_top_of_page_bid_micros": None,
+                "high_top_of_page_bid_micros": None,
+            },
+        )
+
+    def test_real_zero_is_kept(self):
+        metrics = keyword_plan_common.KeywordPlanHistoricalMetrics(
+            avg_monthly_searches=0, competition_index=0
+        )
+        self.set_historical_response(
+            [
+                keyword_plan_idea_service.GenerateKeywordHistoricalMetricsResult(
+                    text="rare", keyword_metrics=metrics
+                )
+            ]
+        )
+
+        [row] = planning.generate_keyword_historical_metrics(
+            customer_id="1234567890", keywords=["rare"]
+        )
+
+        self.assertEqual(row["avg_monthly_searches"], 0)
+        self.assertEqual(row["competition_index"], 0)
+        self.assertIsNone(row["average_cpc_micros"])
+
+    def test_forecast_lists_unavailable_metrics(self):
+        """A MAXIMIZE_CLICKS forecast has no conversions; it is not 0."""
+        self.set_forecast_response(
+            clicks=120.0,
+            cost_micros=1_500_000_000,
+            average_cpc_micros=12_500_000,
+        )
+
+        result = planning.generate_keyword_forecast_metrics(
+            customer_id="1234567890",
+            keywords=["wills"],
+            daily_budget_micros=50_000_000,
+            start_date="2027-03-01",
+        )
+
+        self.assertEqual(result["clicks"], 120.0)
+        self.assertNotIn("conversions", result)
+        self.assertNotIn("average_cpa_micros", result)
+        self.assertEqual(
+            result["unavailable_metrics"], ["conversions", "average_cpa_micros"]
+        )
+
+    def test_total_ideas_uses_api_total(self):
+        """total_ideas reports the API's total, not just the fetched page."""
+        self.service.generate_keyword_ideas.return_value = (
+            keyword_plan_idea_service.GenerateKeywordIdeaResponse(
+                results=[_idea("a", 1), _idea("b", 2)], total_size=25000
+            )
+        )
+
+        result = planning.generate_keyword_ideas(
+            customer_id="1234567890", keywords=["wills"], limit=1
+        )
+
+        self.assertEqual(result["total_ideas"], 25000)
+        self.assertEqual(result["fetched_ideas"], 2)
+        self.assertEqual(result["returned_ideas"], 1)
+
+
+class TestRequestLimits(PlanningToolsTestCase):
+    """Documented API limits are checked before any API call."""
+
+    def test_too_many_seed_keywords(self):
+        with self.assertRaisesRegex(ToolError, "At most 20 seed"):
+            planning.generate_keyword_ideas(
+                customer_id="1234567890",
+                keywords=[f"kw{i}" for i in range(21)],
+            )
+        self.mock_get_client.assert_not_called()
+
+    def test_twenty_seed_keywords_allowed(self):
+        self.set_ideas_response([])
+        planning.generate_keyword_ideas(
+            customer_id="1234567890", keywords=[f"kw{i}" for i in range(20)]
+        )
+        self.assertEqual(len(self.ideas_request().keyword_seed.keywords), 20)
+
+    def test_too_many_geo_targets(self):
+        geos = [str(21100 + i) for i in range(11)]
+        for call in (
+            lambda: planning.generate_keyword_ideas(
+                customer_id="1", keywords=["a"], geo_target_constants=geos
+            ),
+            lambda: planning.generate_keyword_historical_metrics(
+                customer_id="1", keywords=["a"], geo_target_constants=geos
+            ),
+            lambda: planning.generate_keyword_forecast_metrics(
+                customer_id="1",
+                keywords=["a"],
+                daily_budget_micros=1,
+                geo_target_constants=geos,
+            ),
+        ):
+            with self.assertRaisesRegex(ToolError, "At most 10"):
+                call()
+        self.mock_get_client.assert_not_called()
+
+    def test_duplicate_geo_targets_are_merged(self):
+        """An id and its resource name count once, so the API sees no dupes."""
+        self.set_forecast_response(clicks=1.0)
+        planning.generate_keyword_forecast_metrics(
+            customer_id="1234567890",
+            keywords=["wills"],
+            daily_budget_micros=50_000_000,
+            geo_target_constants=["21137", "geoTargetConstants/21137", "2840"],
+        )
+        self.assertEqual(
+            list(self.forecast_request().campaign.geo_target_constants),
+            ["geoTargetConstants/21137", "geoTargetConstants/2840"],
+        )
+
+    def test_too_many_historical_keywords(self):
+        with self.assertRaisesRegex(ToolError, "At most 10000"):
+            planning.generate_keyword_historical_metrics(
+                customer_id="1234567890",
+                keywords=["k"] * 10001,
+            )
+
+
+class TestClientReuse(PlanningToolsTestCase):
+    """Each tool call builds one Google Ads client, however many keywords."""
+
+    def test_forecast_builds_one_client(self):
+        self.set_forecast_response(clicks=1.0)
+        planning.generate_keyword_forecast_metrics(
+            customer_id="1234567890",
+            keywords=[f"kw{i}" for i in range(50)],
+            daily_budget_micros=50_000_000,
+        )
+        self.mock_get_client.assert_called_once()
+        self.assertEqual(
+            len(self.forecast_request().campaign.ad_groups[0].keywords), 50
+        )
+
+    def test_historical_with_month_range_builds_one_client(self):
+        self.set_historical_response([])
+        planning.generate_keyword_historical_metrics(
+            customer_id="1234567890",
+            keywords=["wills"],
+            start_year_month="2026-01",
+            end_year_month="2026-06",
+        )
+        self.mock_get_client.assert_called_once()
+
+    def test_geo_suggestions_build_one_client(self):
+        self.service.suggest_geo_target_constants.return_value = (
+            geo_target_constant_service.SuggestGeoTargetConstantsResponse()
+        )
+        planning.suggest_geo_target_constants(location_names=["California"])
+        self.mock_get_client.assert_called_once_with()
+        self.mock_get_service.assert_called_once_with(
+            self.client, "GeoTargetConstantService"
+        )
+
+
+class TestRateLimiting(PlanningToolsTestCase):
+    """Calls are spaced to 1/s per customer and quota errors are retried."""
+
+    def _ideas(self, customer_id="1234567890"):
+        return planning.generate_keyword_ideas(
+            customer_id=customer_id, keywords=["wills"]
+        )
+
+    def test_back_to_back_calls_are_spaced(self):
+        self.set_ideas_response([])
+        self._ideas()
+        self._ideas()
+        self.now += 0.25
+        self._ideas()
+        self.assertEqual(self.sleeps, [1.0, 0.75])
+
+    def test_different_customers_are_not_throttled_together(self):
+        self.set_ideas_response([])
+        self._ideas("111")
+        self._ideas("222")
+        self.assertEqual(self.sleeps, [])
+
+    def test_no_wait_after_quiet_period(self):
+        self.set_ideas_response([])
+        self._ideas()
+        self.now += 5
+        self._ideas()
+        self.assertEqual(self.sleeps, [])
+
+    def test_quota_error_retried_with_suggested_delay(self):
+        self.service.generate_keyword_ideas.side_effect = [
+            _quota_exception(retry_seconds=3),
+            keyword_plan_idea_service.GenerateKeywordIdeaResponse(
+                results=[_idea("wills", 10)]
+            ),
+        ]
+        result = self._ideas()
+        self.assertEqual(result["returned_ideas"], 1)
+        self.assertEqual(self.service.generate_keyword_ideas.call_count, 2)
+        self.assertIn(3.0, self.sleeps)
+
+    def test_quota_error_without_delay_backs_off(self):
+        self.service.generate_keyword_ideas.side_effect = [
+            _quota_exception(),
+            _quota_exception(),
+            keyword_plan_idea_service.GenerateKeywordIdeaResponse(),
+        ]
+        self._ideas()
+        self.assertEqual(self.service.generate_keyword_ideas.call_count, 3)
+        self.assertEqual(self.sleeps, [1.0, 2.0])
+
+    def test_gives_up_after_max_attempts(self):
+        self.service.generate_keyword_ideas.side_effect = [
+            _quota_exception(retry_seconds=1)
+        ] * 5
+        with self.assertRaisesRegex(ToolError, "Too many requests"):
+            self._ideas()
+        self.assertEqual(
+            self.service.generate_keyword_ideas.call_count,
+            planning._MAX_ATTEMPTS,
+        )
+
+    def test_long_retry_delay_is_not_waited_out(self):
+        """A long delay means a daily quota; report it instead of sleeping."""
+        self.service.generate_keyword_ideas.side_effect = [
+            _quota_exception(
+                retry_seconds=3600, quota_error_name="RESOURCE_EXHAUSTED"
+            )
+        ]
+        with self.assertRaisesRegex(ToolError, "wait 3600 seconds"):
+            self._ideas()
+        self.assertEqual(self.service.generate_keyword_ideas.call_count, 1)
+        self.assertEqual(self.sleeps, [])
+
+    def test_non_quota_errors_are_not_retried(self):
+        self.service.generate_keyword_historical_metrics.side_effect = (
+            _google_ads_exception("Invalid keyword")
+        )
+        with self.assertRaisesRegex(ToolError, "Invalid keyword"):
+            planning.generate_keyword_historical_metrics(
+                customer_id="1234567890", keywords=["wills"]
+            )
+        self.assertEqual(
+            self.service.generate_keyword_historical_metrics.call_count, 1
+        )
 
 
 if __name__ == "__main__":
