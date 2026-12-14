@@ -28,6 +28,7 @@ An [MCP (Model Context Protocol)](https://modelcontextprotocol.io) server that e
 The Google Ads MCP Server exposes [MCP Tools](https://modelcontextprotocol.io/docs/concepts/tools) and [MCP Resources](https://modelcontextprotocol.io/docs/concepts/resources) backed by the [Google Ads API](https://developers.google.com/google-ads/api/reference/rpc/latest/overview). It supports:
 
 - **Read & reporting workflows**: GAQL queries, accessible customer discovery, resource field metadata, and API reference resources.
+- **Keyword planning**: Keyword ideas, historical search volume, and traffic and cost forecasts from the Keyword Planner (`KeywordPlanIdeaService`).
 - **Guarded account mutations**: Asset creation, video uploads, and label management protected by a two-step **Propose & Confirm** workflow.
 - **Flexible deployment**: Run locally over `stdio` with Application Default Credentials, or over **Streamable HTTP** with FastMCP's OAuth proxy and structured audit logging.
 
@@ -168,6 +169,30 @@ By default, tools are mounted with their category namespace prefix (`<namespace>
 | `assets_upload_video_asset` | `assets` | Mutate | Uploads a local video file to YouTube via a background task so it can be referenced by video assets (local `stdio` mode only). |
 | `labels_manage_labels` | `labels` | Mutate | Creates, updates, and removes account labels. |
 | `labels_manage_label_associations` | `labels` | Mutate | Creates and removes label associations on `CAMPAIGN`, `CUSTOMER`, `AD_GROUP`, and `AD_GROUP_CRITERION` resources. |
+| `planning_generate_keyword_ideas` | `planning` | Read | Generates keyword ideas from seed keywords, a page URL, or a whole site, with search volume, competition, and top-of-page bid estimates. |
+| `planning_generate_keyword_historical_metrics` | `planning` | Read | Retrieves historical search volume, competition, and average CPC for a specific list of keywords. |
+| `planning_generate_keyword_forecast_metrics` | `planning` | Read | Forecasts clicks, cost, average CPC, conversions, and average CPA for a keyword list, budget, and bidding strategy. A projection only: nothing is created in the account. |
+| `planning_suggest_geo_target_constants` | `planning` | Read | Resolves place names such as "California" into the geo target constant IDs the planning tools accept. |
+
+#### Keyword planning access requirements
+
+The `planning` tools call the Keyword Planner (`KeywordPlanIdeaService`), which requires the Google Cloud project behind your credentials to have at least **Basic** [access level](https://developers.google.com/google-ads/api/docs/api-policy/access-levels). Since developer tokens were [sunset on September 9, 2026](https://developers.google.com/google-ads/api/docs/api-policy/developer-token), access levels belong to the Cloud project that owns the OAuth client (or service account) used to authenticate, not to a developer token.
+
+- **Test** access (granted when you enable the API) only works against test accounts; calls to production accounts fail with `CLOUD_PROJECT_NOT_APPROVED_FOR_PRODUCTION`.
+- **Explorer** access is not enough: it explicitly excludes planning services such as `KeywordPlanIdeaService`.
+- **Basic** access works against production accounts. Apply from the [Google Ads API Overview page](https://console.cloud.google.com/google/ads-apis/overview) in the Cloud console; brand verification of the Cloud project is a prerequisite.
+
+Keyword planning requests are limited to [1 request per second per customer ID](https://developers.google.com/google-ads/api/docs/best-practices/quotas). The `planning` tools space out calls for the same customer automatically and retry short-lived quota errors.
+
+When Application Default Credentials expire, the `planning` tools return a "Google Ads sign-in has expired or is missing" error with the command to sign in again. Run it with your own OAuth client file and both scopes; the plain `gcloud auth application-default login` that gcloud suggests produces credentials without the Google Ads scope:
+
+```sh
+gcloud auth application-default login \
+  --client-id-file=<path to your OAuth client JSON> \
+  --scopes=https://www.googleapis.com/auth/adwords,https://www.googleapis.com/auth/cloud-platform
+```
+
+If sign-in expires about daily on a Google Workspace account, the likely cause is the Workspace **Google Cloud session control** policy (Admin console, Security, Google Cloud session control), which forces re-authentication of gcloud credentials after a set time. A Workspace admin can lengthen that interval or exempt trusted apps.
 
 ### Available Resources
 
@@ -214,6 +239,9 @@ namespaces:
     prefix: "metadata"
     enabled_tools:
       - get_resource_metadata: true
+
+  # Enable the keyword planning tools -> "planning_generate_keyword_ideas"
+  planning: true
 
   # Disable mutate categories for a strictly read-only deployment
   labels: false
@@ -376,6 +404,9 @@ Launch your MCP client and verify that `google-ads-mcp` appears in the connected
 - `What customers do I have access to?`
 - `How many active campaigns do I have for customer ID 1234567890?`
 - `How is my campaign performance this week for customer ID 1234567890?`
+- `I'm designing a landing page for estate planning services. What keywords should the copy target, and what would 30 days of traffic cost at a $50 daily budget in California?`
+
+  This drives the whole planning loop: `generate_keyword_ideas` seeded from the page's themes, `generate_keyword_historical_metrics` on the shortlist, `suggest_geo_target_constants` to resolve "California", and `generate_keyword_forecast_metrics` for projected clicks and cost.
 
 > **Tip:** Most tools require a `customer_id`. Including the customer ID directly in your prompt makes switching across multiple accounts faster.
 

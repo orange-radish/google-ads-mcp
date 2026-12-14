@@ -800,6 +800,473 @@
       "annotations": {
         "readOnlyHint": true
       },
+      "description": "Forecasts clicks and cost for a candidate keyword list.\n\nThis is a what-if projection only: nothing is created or changed in the\nGoogle Ads account, and no campaign, ad group or keyword is saved. Use it\nafter shortlisting keywords to sanity-check whether a proposed budget can\nbuy meaningful traffic.\n\nWhich metrics come back depends on the bidding strategy: MAXIMIZE_CLICKS\nand MANUAL_CPC forecast clicks (and average CPC); MAXIMIZE_CONVERSIONS\nforecasts conversions (and average CPA). Cost is forecast for all three.\nImpressions and CTR are not available from this API method.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "bidding_strategy": {
+            "default": "MAXIMIZE_CLICKS",
+            "description": "MAXIMIZE_CLICKS, MAXIMIZE_CONVERSIONS or MANUAL_CPC.",
+            "type": "string"
+          },
+          "currency_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Three-letter currency code for the returned monetary\nvalues, for example \"USD\". Defaults to the account currency."
+          },
+          "customer_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              }
+            ],
+            "description": "The id of the customer. Punctuation is stripped, so\n123-456-7890 and 1234567890 are equivalent."
+          },
+          "daily_budget_micros": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Daily spend target in micros. Required for\nMAXIMIZE_CLICKS and MAXIMIZE_CONVERSIONS, optional for MANUAL_CPC.\n1,000,000 micros = one unit of the account currency, so a $50/day\nbudget is 50000000. The API enforces a minimum and reports it in\nthe error if the budget is too low."
+          },
+          "end_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Last day of the forecast period, \"YYYY-MM-DD\", within one\nyear from today. Defaults to 30 days after the start date."
+          },
+          "geo_target_constants": {
+            "default": [],
+            "description": "Up to 10 locations to forecast for, either ids\nor full resource names (\"21137\" or \"geoTargetConstants/21137\"). Use\n`suggest_geo_target_constants` to resolve a place name into an id.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "keywords": {
+            "description": "The keywords to forecast.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "language": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Language constant to forecast for, either an id or a full\nresource name (\"1000\" or \"languageConstants/1000\"). Common ids:\n1000=English, 1001=German, 1002=French, 1003=Spanish, 1004=Italian,\n1005=Japanese, 1010=Dutch, 1014=Portuguese, 1017=Chinese\n(simplified), 1019=Arabic, 1031=Russian, 1040=Vietnamese. For any\nother language, use the `search` tool on the `language_constant`\nresource to look up its id."
+          },
+          "login_customer_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Optional manager customer ID to use as the\nlogin-customer-id header."
+          },
+          "match_type": {
+            "default": "BROAD",
+            "description": "Match type applied to every keyword: BROAD, PHRASE or\nEXACT.",
+            "type": "string"
+          },
+          "max_cpc_bid_micros": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Maximum CPC bid in micros. Required for MANUAL_CPC;\nfor MAXIMIZE_CLICKS it is an optional bid ceiling, and it is ignored\nfor MAXIMIZE_CONVERSIONS."
+          },
+          "start_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "First day of the forecast period, \"YYYY-MM-DD\". Must be in\nthe future in the account's time zone. Defaults to two days from\ntoday, which is valid for every time zone."
+          }
+        },
+        "required": [
+          "customer_id",
+          "keywords"
+        ],
+        "type": "object"
+      },
+      "name": "planning_generate_keyword_forecast_metrics",
+      "outputSchema": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "title": "Planning Generate Keyword Forecast Metrics"
+    },
+    {
+      "_meta": {
+        "fastmcp": {
+          "tags": []
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Looks up historical search volume, competition and CPC for keywords.\n\nUse this on a shortlist of keywords you already have - typically the ideas\nworth keeping from `generate_keyword_ideas` - to decide which terms the\npage copy and ad text should target. To discover new keywords instead, use\n`generate_keyword_ideas`; to read keywords already in an account, use the\n`search` tool on the `ad_group_criterion` resource.\n\nClose variants (\"flag pull\" / \"flag pulls\") may come back folded into one\nrow (listed in `close_variants`) or as separate rows with identical\nnumbers. Either way they are one bucket of demand: do not add them up.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "customer_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              }
+            ],
+            "description": "The id of the customer. Punctuation is stripped, so\n123-456-7890 and 1234567890 are equivalent."
+          },
+          "end_year_month": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Last month of the historical window, \"YYYY-MM\"."
+          },
+          "geo_target_constants": {
+            "default": [],
+            "description": "Up to 10 locations to report volumes for, either\nids or full resource names (\"21137\" or \"geoTargetConstants/21137\").\nUse `suggest_geo_target_constants` to resolve a place name into an\nid.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "include_adult_keywords": {
+            "default": false,
+            "description": "Whether adult keywords may be returned.",
+            "type": "boolean"
+          },
+          "include_average_cpc": {
+            "default": true,
+            "description": "Whether to include the average CPC per keyword.",
+            "type": "boolean"
+          },
+          "include_monthly_search_volumes": {
+            "default": false,
+            "description": "Adds a month-by-month search volume\nbreakdown and a `trend` summary to each keyword. Ask for a 24-month\nwindow to get the year-over-year change and to tell recurring\nspikes from one-offs.",
+            "type": "boolean"
+          },
+          "keyword_plan_network": {
+            "default": "GOOGLE_SEARCH",
+            "description": "GOOGLE_SEARCH or GOOGLE_SEARCH_AND_PARTNERS.",
+            "type": "string"
+          },
+          "keywords": {
+            "description": "The keywords or phrases to look up, at most 10,000.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "language": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Language constant to restrict metrics to, either an id or a\nfull resource name (\"1000\" or \"languageConstants/1000\"). Common ids:\n1000=English, 1001=German, 1002=French, 1003=Spanish, 1004=Italian,\n1005=Japanese, 1010=Dutch, 1014=Portuguese, 1017=Chinese\n(simplified), 1019=Arabic, 1031=Russian, 1040=Vietnamese. For any\nother language, use the `search` tool on the `language_constant`\nresource to look up its id."
+          },
+          "login_customer_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Optional manager customer ID to use as the\nlogin-customer-id header."
+          },
+          "start_year_month": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "First month of the historical window, \"YYYY-MM\".\nMust be supplied together with `end_year_month`. Defaults to the\nAPI's own window (the last 12 months) when omitted. Data goes back\nat most 4 years."
+          }
+        },
+        "required": [
+          "customer_id",
+          "keywords"
+        ],
+        "type": "object"
+      },
+      "name": "planning_generate_keyword_historical_metrics",
+      "outputSchema": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "title": "Planning Generate Keyword Historical Metrics"
+    },
+    {
+      "_meta": {
+        "fastmcp": {
+          "tags": []
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Generates NEW keyword ideas with search volume and bid estimates.\n\nThis is a research/discovery tool: it asks Google for keywords related to\nthe seeds you provide. It does NOT list the keywords already present in an\naccount - for that, use the `search` tool on the `ad_group_criterion`\nresource.\n\n### Designing a landing page or ad copy\nThis is the primary use case. When researching keywords for a page that is\nstill being designed, seed with 3-10 candidate keywords derived from the\npage's topic and copy themes; `page_url` is optional and is most useful for\nanalyzing a competitor's page or an existing draft. Call this tool\niteratively as the copy themes evolve, then shortlist the best ideas and\npass them to `generate_keyword_historical_metrics` for detail, and to\n`generate_keyword_forecast_metrics` to project clicks and cost.\n\nThe Keyword Planner allows about one request per second per customer;\ncalls are spaced out automatically, so prefer fewer, broader calls.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "customer_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              }
+            ],
+            "description": "The id of the customer. Punctuation is stripped, so\n123-456-7890 and 1234567890 are equivalent."
+          },
+          "geo_target_constants": {
+            "default": [],
+            "description": "Up to 10 locations to report volumes for, either\nids or full resource names (\"21137\" or \"geoTargetConstants/21137\").\nUse `suggest_geo_target_constants` to resolve a place name into an\nid.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "include_adult_keywords": {
+            "default": false,
+            "description": "Whether adult keywords may be returned.",
+            "type": "boolean"
+          },
+          "include_monthly_search_volumes": {
+            "default": false,
+            "description": "Adds a month-by-month search volume\nbreakdown and a `trend` summary (see\n`generate_keyword_historical_metrics`) to each idea. This makes the\nresponse much larger, so only enable it when seasonality matters.",
+            "type": "boolean"
+          },
+          "keyword_plan_network": {
+            "default": "GOOGLE_SEARCH",
+            "description": "GOOGLE_SEARCH or GOOGLE_SEARCH_AND_PARTNERS.",
+            "type": "string"
+          },
+          "keywords": {
+            "default": [],
+            "description": "Seed keywords or phrases to find related ideas for, at most\n20.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "language": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Language constant to restrict ideas to, either an id or a\nfull resource name (\"1000\" or \"languageConstants/1000\"). Common ids:\n1000=English, 1001=German, 1002=French, 1003=Spanish, 1004=Italian,\n1005=Japanese, 1010=Dutch, 1014=Portuguese, 1017=Chinese\n(simplified), 1019=Arabic, 1031=Russian, 1040=Vietnamese. For any\nother language, use the `search` tool on the `language_constant`\nresource to look up its id."
+          },
+          "limit": {
+            "default": 50,
+            "description": "How many ideas to return. Ideas are sorted by average monthly\nsearches (highest first) and then truncated, so raise this to see\nmore of the long tail.",
+            "type": "integer"
+          },
+          "login_customer_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Optional manager customer ID to use as the\nlogin-customer-id header."
+          },
+          "page_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "A specific page URL to derive ideas from. May be combined\nwith `keywords`."
+          },
+          "site": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "A whole domain to derive ideas from. Cannot be combined with\n`keywords` or `page_url`."
+          }
+        },
+        "required": [
+          "customer_id"
+        ],
+        "type": "object"
+      },
+      "name": "planning_generate_keyword_ideas",
+      "outputSchema": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "title": "Planning Generate Keyword Ideas"
+    },
+    {
+      "_meta": {
+        "fastmcp": {
+          "tags": []
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Resolves place names into geo target constant ids.\n\nUse this to turn a location the user mentioned (\"California\", \"London\")\ninto the `geo_target_constants` value the other planning tools expect. No\ncustomer id is required.\n\nPlace names are ambiguous across countries, so set `country_code` when the\nintended country is known - \"Paris\" matches locations in both France and\nthe United States.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "country_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Two-letter country code to restrict suggestions to, for\nexample \"US\". Defaults to searching all countries."
+          },
+          "locale": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Language to return location names in, for example \"en\".\nDefaults to English."
+          },
+          "location_names": {
+            "description": "Place names to look up, for example\n[\"California\", \"San Diego\"].",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "location_names"
+        ],
+        "type": "object"
+      },
+      "name": "planning_suggest_geo_target_constants",
+      "outputSchema": {
+        "properties": {
+          "result": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "result"
+        ],
+        "type": "object",
+        "x-fastmcp-wrap-result": true
+      },
+      "title": "Planning Suggest Geo Target Constants"
+    },
+    {
+      "_meta": {
+        "fastmcp": {
+          "tags": []
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true
+      },
       "description": "Fetches data from the Google Ads API using the search method",
       "inputSchema": {
         "additionalProperties": false,

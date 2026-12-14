@@ -36,6 +36,7 @@ class TestToolsMounting(unittest.IsolatedAsyncioTestCase):
                     "metadata": True,
                     "labels": True,
                     "assets": True,
+                    "planning": True,
                 }
             }
         )
@@ -54,6 +55,12 @@ class TestToolsMounting(unittest.IsolatedAsyncioTestCase):
         self.assertIn("labels_manage_label_associations", tool_names)
         self.assertIn("assets_create_asset", tool_names)
         self.assertIn("assets_upload_video_asset", tool_names)
+        self.assertIn("planning_generate_keyword_ideas", tool_names)
+        self.assertIn(
+            "planning_generate_keyword_historical_metrics", tool_names
+        )
+        self.assertIn("planning_generate_keyword_forecast_metrics", tool_names)
+        self.assertIn("planning_suggest_geo_target_constants", tool_names)
 
     @patch("ads_mcp.config.ToolsConfig.load")
     async def test_mounting_disabled_namespaces(self, mock_load):
@@ -65,6 +72,7 @@ class TestToolsMounting(unittest.IsolatedAsyncioTestCase):
                     "customers": True,
                     "search": False,
                     "metadata": False,
+                    "planning": False,
                 }
             }
         )
@@ -78,6 +86,7 @@ class TestToolsMounting(unittest.IsolatedAsyncioTestCase):
         self.assertIn("customers_list_accessible_customers", tool_names)
         self.assertNotIn("search_search", tool_names)
         self.assertNotIn("metadata_get_resource_metadata", tool_names)
+        self.assertNotIn("planning_generate_keyword_ideas", tool_names)
 
     @patch("ads_mcp.config.ToolsConfig.load")
     async def test_mounting_custom_prefixes(self, mock_load):
@@ -88,6 +97,7 @@ class TestToolsMounting(unittest.IsolatedAsyncioTestCase):
                     "customers": "accounts",
                     "search": "query",
                     "metadata": "info",
+                    "planning": "keywords",
                 }
             }
         )
@@ -101,6 +111,7 @@ class TestToolsMounting(unittest.IsolatedAsyncioTestCase):
         self.assertIn("accounts_list_accessible_customers", tool_names)
         self.assertIn("query_search", tool_names)
         self.assertIn("info_get_resource_metadata", tool_names)
+        self.assertIn("keywords_generate_keyword_ideas", tool_names)
 
     @patch("ads_mcp.config.ToolsConfig.load")
     async def test_mounting_fine_grained_tool_enablement(self, mock_load):
@@ -118,6 +129,13 @@ class TestToolsMounting(unittest.IsolatedAsyncioTestCase):
                         ],
                     },
                     "search": True,
+                    "planning": {
+                        "enabled": True,
+                        "enabled_tools": [
+                            # Only the forecast tool is left enabled.
+                            {"generate_keyword_forecast_metrics": True}
+                        ],
+                    },
                 }
             }
         )
@@ -130,6 +148,9 @@ class TestToolsMounting(unittest.IsolatedAsyncioTestCase):
 
         self.assertNotIn("accounts_list_accessible_customers", tool_names)
         self.assertIn("search_search", tool_names)
+        self.assertIn("planning_generate_keyword_forecast_metrics", tool_names)
+        self.assertNotIn("planning_generate_keyword_ideas", tool_names)
+        self.assertNotIn("planning_suggest_geo_target_constants", tool_names)
 
     @patch("importlib.import_module")
     @patch("pkgutil.iter_modules")
