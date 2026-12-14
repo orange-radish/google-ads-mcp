@@ -950,7 +950,7 @@
       "annotations": {
         "readOnlyHint": true
       },
-      "description": "Looks up historical search volume, competition and CPC for keywords.\n\nUse this on a shortlist of keywords you already have - typically the ideas\nworth keeping from `generate_keyword_ideas` - to decide which terms the\npage copy and ad text should target. To discover new keywords instead, use\n`generate_keyword_ideas`; to read keywords already in an account, use the\n`search` tool on the `ad_group_criterion` resource.\n\nNote that the API groups close variants of a keyword together, so fewer\nrows may come back than keywords you asked about.",
+      "description": "Looks up historical search volume, competition and CPC for keywords.\n\nUse this on a shortlist of keywords you already have - typically the ideas\nworth keeping from `generate_keyword_ideas` - to decide which terms the\npage copy and ad text should target. To discover new keywords instead, use\n`generate_keyword_ideas`; to read keywords already in an account, use the\n`search` tool on the `ad_group_criterion` resource.\n\nClose variants (\"flag pull\" / \"flag pulls\") may come back folded into one\nrow (listed in `close_variants`) or as separate rows with identical\nnumbers. Either way they are one bucket of demand: do not add them up.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -997,7 +997,7 @@
           },
           "include_monthly_search_volumes": {
             "default": false,
-            "description": "Adds a month-by-month search volume\nbreakdown to each keyword.",
+            "description": "Adds a month-by-month search volume\nbreakdown and a `trend` summary to each keyword. Ask for a 24-month\nwindow to get the year-over-year change and to tell recurring\nspikes from one-offs.",
             "type": "boolean"
           },
           "keyword_plan_network": {
@@ -1060,20 +1060,8 @@
       },
       "name": "planning_generate_keyword_historical_metrics",
       "outputSchema": {
-        "properties": {
-          "result": {
-            "items": {
-              "additionalProperties": true,
-              "type": "object"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "result"
-        ],
-        "type": "object",
-        "x-fastmcp-wrap-result": true
+        "additionalProperties": true,
+        "type": "object"
       },
       "title": "Planning Generate Keyword Historical Metrics"
     },
@@ -1116,7 +1104,7 @@
           },
           "include_monthly_search_volumes": {
             "default": false,
-            "description": "Adds a month-by-month search volume\nbreakdown to each idea. This makes the response much larger, so only\nenable it when seasonality matters.",
+            "description": "Adds a month-by-month search volume\nbreakdown and a `trend` summary (see\n`generate_keyword_historical_metrics`) to each idea. This makes the\nresponse much larger, so only enable it when seasonality matters.",
             "type": "boolean"
           },
           "keyword_plan_network": {

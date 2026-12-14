@@ -21,6 +21,9 @@ from unittest.mock import MagicMock, patch
 from fastmcp.exceptions import ToolError
 
 from ads_mcp.tools import planning
+from ads_mcp.tools import planning_trends
+import google.auth.exceptions
+import grpc
 
 from google.ads.googleads.v26.common.types import criteria
 from google.ads.googleads.v26.common.types import keyword_plan_common
@@ -170,6 +173,9 @@ class PlanningToolsTestCase(unittest.TestCase):
             patch.object(planning, "_sleep", side_effect=fake_sleep),
             patch.object(planning, "_monotonic", side_effect=lambda: self.now),
             patch.dict(planning._next_call_at, clear=True),
+            # The currency lookup is its own GoogleAdsService call; tests of
+            # it live in TestAccountCurrency.
+            patch.object(planning, "_account_currency", return_value="USD"),
         ]
         for patcher in time_patchers:
             patcher.start()
@@ -542,10 +548,12 @@ class TestGenerateKeywordHistoricalMetrics(PlanningToolsTestCase):
             ]
         )
 
-        results = planning.generate_keyword_historical_metrics(
+        response = planning.generate_keyword_historical_metrics(
             customer_id="1234567890",
             keywords=["estate planning", "living trust"],
         )
+        self.assertEqual(response["currency_code"], "USD")
+        results = response["keywords"]
 
         self.assertEqual(
             results[0],
@@ -580,7 +588,7 @@ class TestGenerateKeywordHistoricalMetrics(PlanningToolsTestCase):
             customer_id="1234567890",
             keywords=["wills"],
             include_average_cpc=False,
-        )
+        )["keywords"]
 
         self.assertFalse(
             self.historical_request().historical_metrics_options.include_average_cpc
@@ -1070,7 +1078,7 @@ class TestMissingMetrics(PlanningToolsTestCase):
 
         [row] = planning.generate_keyword_historical_metrics(
             customer_id="1234567890", keywords=["rare"]
-        )
+        )["keywords"]
 
         self.assertEqual(row["avg_monthly_searches"], 0)
         self.assertEqual(row["competition_index"], 0)
@@ -1205,7 +1213,7 @@ class TestClientReuse(PlanningToolsTestCase):
             geo_target_constant_service.SuggestGeoTargetConstantsResponse()
         )
         planning.suggest_geo_target_constants(location_names=["California"])
-        self.mock_get_client.assert_called_once_with()
+        self.mock_get_client.assert_called_once_with(login_customer_id=None)
         self.mock_get_service.assert_called_once_with(
             self.client, "GeoTargetConstantService"
         )
@@ -1296,6 +1304,384 @@ class TestRateLimiting(PlanningToolsTestCase):
         self.assertEqual(
             self.service.generate_keyword_historical_metrics.call_count, 1
         )
+
+
+def _monthly(values, start_year=2024, start_month=12):
+    """Builds a {"YYYY-MM": n} series of consecutive months."""
+    series = {}
+    year, month = start_year, start_month
+    for value in values:
+        series[f"{year}-{month:02d}"] = value
+        month += 1
+        if month > 12:
+            year, month = year + 1, 1
+    return series
+
+
+def _historical_result(text, avg, monthly):
+    """Builds a historical metrics result from a {"YYYY-MM": n} series."""
+    metrics = keyword_plan_common.KeywordPlanHistoricalMetrics(
+        avg_monthly_searches=avg,
+        monthly_search_volumes=[
+            keyword_plan_common.MonthlySearchVolume(
+                year=int(key[:4]),
+                month=_MONTH[planning._MONTH_NAMES[int(key[5:]) - 1]],
+                monthly_searches=value,
+            )
+            for key, value in monthly.items()
+        ],
+    )
+    return keyword_plan_idea_service.GenerateKeywordHistoricalMetricsResult(
+        text=text, keyword_metrics=metrics
+    )
+
+
+class _FakeRpcError(grpc.RpcError):
+    """A gRPC error with a status code and details, like _InactiveRpcError."""
+
+    def __init__(self, code, details):
+        super().__init__(details)
+        self._code = code
+        self._details = details
+
+    def code(self):
+        return self._code
+
+    def details(self):
+        return self._details
+
+
+class TestTrendSummaries(unittest.TestCase):
+    """The monthly-volume summary computed by planning_trends."""
+
+    def test_no_months_is_none(self):
+        self.assertIsNone(planning_trends.summarize_monthly_volumes({}))
+
+    def test_flat_series(self):
+        summary = planning_trends.summarize_monthly_volumes(
+            _monthly([100] * 24)
+        )
+        self.assertEqual(summary["sparkline"], "▄" * 12)
+        self.assertEqual(summary["direction"], "stable")
+        self.assertEqual(summary["yoy_change_pct"], 0)
+        self.assertFalse(summary["seasonal"])
+        self.assertIsNone(summary["spike"])
+        self.assertEqual(summary["window"], "2025-12..2026-11")
+
+    def test_rising_and_declining(self):
+        rising = planning_trends.summarize_monthly_volumes(
+            _monthly([100] * 12 + [130] * 12)
+        )
+        declining = planning_trends.summarize_monthly_volumes(
+            _monthly([100] * 12 + [70] * 12)
+        )
+        self.assertEqual(rising["direction"], "rising")
+        self.assertEqual(rising["yoy_change_pct"], 30)
+        self.assertEqual(declining["direction"], "declining")
+
+    def test_twelve_months_has_no_direction(self):
+        summary = planning_trends.summarize_monthly_volumes(
+            _monthly([10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120])
+        )
+        self.assertIsNone(summary["direction"])
+        self.assertIsNone(summary["yoy_change_pct"])
+        self.assertEqual(summary["sparkline"], "▁▂▂▃▄▄▅▅▆▇▇█")
+        self.assertEqual(summary["peak_month"], "2025-11")
+
+    def test_one_off_spike(self):
+        # One televised event in March: the 12-month mean is inflated.
+        last = [350] * 12
+        last[3] = 12100
+        summary = planning_trends.summarize_monthly_volumes(
+            _monthly([350] * 12 + last)
+        )
+        self.assertEqual(
+            summary["spike"],
+            {
+                "month": "2026-03",
+                "searches": 12100,
+                "recurring": False,
+                "avg_without_spike": 350,
+            },
+        )
+        self.assertEqual(summary["median_monthly_searches"], 350)
+        self.assertTrue(summary["seasonal"])
+        # The spike month is left out of the year-over-year comparison.
+        self.assertEqual(summary["direction"], "stable")
+        self.assertEqual(summary["yoy_change_pct"], 0)
+
+    def test_median_is_whole_number(self):
+        summary = planning_trends.summarize_monthly_volumes(
+            _monthly([100, 101] * 6)
+        )
+        self.assertEqual(summary["median_monthly_searches"], 100)
+
+    def test_recurring_spike(self):
+        year = [1000] * 12
+        year[3] = 600000
+        summary = planning_trends.summarize_monthly_volumes(
+            _monthly(year + year)
+        )
+        self.assertTrue(summary["spike"]["recurring"])
+
+    def test_spike_without_prior_year(self):
+        year = [100] * 12
+        year[5] = 900
+        summary = planning_trends.summarize_monthly_volumes(_monthly(year))
+        self.assertIsNone(summary["spike"]["recurring"])
+
+    def test_seasonal_without_spike(self):
+        # Peak is 2-5x the rest: a season, not a spike.
+        year = [100] * 12
+        year[11] = 400
+        summary = planning_trends.summarize_monthly_volumes(_monthly(year))
+        self.assertTrue(summary["seasonal"])
+        self.assertIsNone(summary["spike"])
+
+    def test_same_buckets_marked(self):
+        series = _monthly([110, 90, 140] * 8)
+        rows = [
+            {
+                "text": "flag pull",
+                "avg_monthly_searches": 110,
+                "monthly_search_volumes": series,
+            },
+            {
+                "text": "flag pulls",
+                "avg_monthly_searches": 110,
+                "monthly_search_volumes": dict(series),
+            },
+            {
+                "text": "flag football",
+                "avg_monthly_searches": 110,
+                "monthly_search_volumes": _monthly([110] * 24),
+            },
+        ]
+        planning_trends.mark_same_buckets(rows)
+        self.assertNotIn("same_bucket_as", rows[0])
+        self.assertEqual(rows[1]["same_bucket_as"], "flag pull")
+        self.assertNotIn("same_bucket_as", rows[2])
+
+    def test_short_or_empty_series_not_marked(self):
+        rows = [
+            {"text": "a", "monthly_search_volumes": _monthly([0] * 24)},
+            {"text": "b", "monthly_search_volumes": _monthly([0] * 24)},
+            {"text": "c", "monthly_search_volumes": _monthly([5] * 6)},
+            {"text": "d", "monthly_search_volumes": _monthly([5] * 6)},
+        ]
+        planning_trends.mark_same_buckets(rows)
+        self.assertFalse(any("same_bucket_as" in row for row in rows))
+
+
+class TestTrendsInTools(PlanningToolsTestCase):
+    """Trend summaries and same-bucket marks in the tool output."""
+
+    def test_historical_metrics_include_trend(self):
+        spiky = [350] * 24
+        spiky[15] = 12100
+        series = _monthly(spiky)
+        self.set_historical_response(
+            [
+                _historical_result("flag football scoring", 1300, series),
+                _historical_result("flag football scores", 1300, series),
+            ]
+        )
+
+        response = planning.generate_keyword_historical_metrics(
+            customer_id="1234567890",
+            keywords=["flag football scoring", "flag football scores"],
+            start_year_month="2024-12",
+            end_year_month="2026-11",
+            include_monthly_search_volumes=True,
+        )
+
+        first, second = response["keywords"]
+        self.assertEqual(first["trend"]["spike"]["avg_without_spike"], 350)
+        self.assertEqual(first["trend"]["spike"]["month"], "2026-03")
+        self.assertEqual(len(first["monthly_search_volumes"]), 24)
+        self.assertNotIn("same_bucket_as", first)
+        self.assertEqual(second["same_bucket_as"], "flag football scoring")
+
+    def test_no_trend_without_monthly_volumes(self):
+        self.set_historical_response(
+            [_historical_result("wills", 10, _monthly([10] * 12))]
+        )
+        [row] = planning.generate_keyword_historical_metrics(
+            customer_id="1234567890", keywords=["wills"]
+        )["keywords"]
+        self.assertNotIn("trend", row)
+        self.assertNotIn("monthly_search_volumes", row)
+
+    def test_ideas_include_trend_and_currency(self):
+        months = [(2025, _MONTH.JANUARY, 100), (2025, _MONTH.FEBRUARY, 300)]
+        self.set_ideas_response([_idea("estate planning", 200, months)])
+
+        result = planning.generate_keyword_ideas(
+            customer_id="1234567890",
+            keywords=["estate planning"],
+            include_monthly_search_volumes=True,
+        )
+
+        self.assertEqual(result["currency_code"], "USD")
+        trend = result["ideas"][0]["trend"]
+        self.assertEqual(trend["sparkline"], "▁█")
+        self.assertEqual(trend["peak_month"], "2025-02")
+
+
+class TestAccountCurrency(unittest.TestCase):
+    """The account currency lookup behind `currency_code`."""
+
+    def setUp(self):
+        self.service = MagicMock()
+        patcher = patch(
+            "ads_mcp.utils.get_googleads_service_from_client",
+            return_value=self.service,
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        cache = patch.dict(planning._currency_by_customer, clear=True)
+        cache.start()
+        self.addCleanup(cache.stop)
+
+    def test_reads_and_caches_currency(self):
+        row = MagicMock()
+        row.customer.currency_code = "EUR"
+        self.service.search.return_value = [row]
+        client = MagicMock()
+
+        self.assertEqual(planning._account_currency(client, "123"), "EUR")
+        self.assertEqual(planning._account_currency(client, "123"), "EUR")
+        self.service.search.assert_called_once()
+
+    def test_failure_returns_none(self):
+        self.service.search.side_effect = _google_ads_exception()
+        self.assertIsNone(planning._account_currency(MagicMock(), "123"))
+
+
+class TestCredentialErrors(PlanningToolsTestCase):
+    """Expired or missing sign-in surfaces as one clear, actionable error."""
+
+    _REAUTH_DETAILS = (
+        "Getting metadata from plugin failed with error: Reauthentication is "
+        "needed. Please run `gcloud auth application-default login` to "
+        "reauthenticate."
+    )
+
+    def assert_reauth_error(self, raised):
+        message = str(raised.exception)
+        self.assertIn("sign-in has expired or is missing", message)
+        self.assertIn("not a Google outage", message)
+        self.assertIn(
+            "--scopes=https://www.googleapis.com/auth/adwords", message
+        )
+        self.assertIn("--client-id-file=", message)
+
+    def test_grpc_metadata_failure_mid_call(self):
+        self.service.generate_keyword_historical_metrics.side_effect = (
+            _FakeRpcError(grpc.StatusCode.UNAVAILABLE, self._REAUTH_DETAILS)
+        )
+        with self.assertRaises(ToolError) as raised:
+            planning.generate_keyword_historical_metrics(
+                customer_id="1234567890", keywords=["wills"]
+            )
+        self.assert_reauth_error(raised)
+        # A sign-in failure is not retried like a quota error.
+        self.service.generate_keyword_historical_metrics.assert_called_once()
+
+    def test_unauthenticated_status(self):
+        self.service.generate_keyword_ideas.side_effect = _FakeRpcError(
+            grpc.StatusCode.UNAUTHENTICATED, "Request had invalid credentials"
+        )
+        with self.assertRaises(ToolError) as raised:
+            planning.generate_keyword_ideas(
+                customer_id="1234567890", keywords=["wills"]
+            )
+        self.assert_reauth_error(raised)
+
+    def test_refresh_error_building_client(self):
+        self.mock_get_client.side_effect = google.auth.exceptions.RefreshError(
+            "Reauthentication is needed"
+        )
+        with self.assertRaises(ToolError) as raised:
+            planning.suggest_geo_target_constants(location_names=["Ohio"])
+        self.assert_reauth_error(raised)
+
+    def test_missing_credentials(self):
+        self.mock_get_client.side_effect = (
+            google.auth.exceptions.DefaultCredentialsError("not found")
+        )
+        with self.assertRaises(ToolError) as raised:
+            planning.generate_keyword_forecast_metrics(
+                customer_id="1234567890",
+                keywords=["wills"],
+                daily_budget_micros=1_000_000,
+            )
+        self.assert_reauth_error(raised)
+
+    def test_geo_suggestions_mid_call(self):
+        self.service.suggest_geo_target_constants.side_effect = _FakeRpcError(
+            grpc.StatusCode.UNAVAILABLE, self._REAUTH_DETAILS
+        )
+        with self.assertRaises(ToolError) as raised:
+            planning.suggest_geo_target_constants(location_names=["Ohio"])
+        self.assert_reauth_error(raised)
+
+    def test_other_grpc_errors_pass_through(self):
+        error = _FakeRpcError(grpc.StatusCode.UNAVAILABLE, "Connection reset")
+        self.service.generate_keyword_ideas.side_effect = error
+        with self.assertRaises(_FakeRpcError):
+            planning.generate_keyword_ideas(
+                customer_id="1234567890", keywords=["wills"]
+            )
+
+    def test_authentication_error_from_api(self):
+        from google.ads.googleads.errors import GoogleAdsException
+        from google.ads.googleads.v26.errors.types import authentication_error
+        from google.ads.googleads.v26.errors.types import errors as ads_errors
+
+        failure = ads_errors.GoogleAdsFailure(
+            errors=[
+                ads_errors.GoogleAdsError(
+                    error_code=ads_errors.ErrorCode(
+                        authentication_error=(
+                            authentication_error.AuthenticationErrorEnum.AuthenticationError.OAUTH_TOKEN_EXPIRED
+                        )
+                    ),
+                    message="OAuth token expired",
+                )
+            ]
+        )
+        self.service.generate_keyword_ideas.side_effect = GoogleAdsException(
+            MagicMock(), MagicMock(), failure, "req-auth"
+        )
+        with self.assertRaises(ToolError) as raised:
+            planning.generate_keyword_ideas(
+                customer_id="1234567890", keywords=["wills"]
+            )
+        self.assert_reauth_error(raised)
+
+    def test_other_api_errors_unchanged(self):
+        self.service.generate_keyword_ideas.side_effect = _google_ads_exception(
+            "Invalid argument"
+        )
+        with self.assertRaises(ToolError) as raised:
+            planning.generate_keyword_ideas(
+                customer_id="1234567890", keywords=["wills"]
+            )
+        self.assertIn("Invalid argument", str(raised.exception))
+        self.assertNotIn("sign-in", str(raised.exception))
+
+    def test_remote_mode_message(self):
+        self.mock_get_client.side_effect = google.auth.exceptions.RefreshError(
+            "expired"
+        )
+        with patch.object(
+            planning.utils, "is_remote_oauth_mode", return_value=True
+        ):
+            with self.assertRaises(ToolError) as raised:
+                planning.suggest_geo_target_constants(location_names=["Ohio"])
+        self.assertIn("reconnect it in your MCP client", str(raised.exception))
+        self.assertNotIn("gcloud", str(raised.exception))
 
 
 if __name__ == "__main__":

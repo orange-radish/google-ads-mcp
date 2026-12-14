@@ -30,8 +30,11 @@ from fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 import ads_mcp.utils as utils
+from ads_mcp.tools import planning_trends
+import google.auth.exceptions
 from google.ads.googleads.client import GoogleAdsClient
 from google.ads.googleads.errors import GoogleAdsException
+import grpc
 
 planning_mcp = FastMCP("planning")
 
@@ -73,6 +76,28 @@ _monotonic: Callable[[], float] = time.monotonic
 _throttle_lock = threading.Lock()
 _next_call_at: Dict[str, float] = {}
 
+# Account currency per customer id. Bid and CPC estimates are in the account's
+# currency, which the planning responses do not state.
+_currency_by_customer: Dict[str, str | None] = {}
+
+# Expired or missing Application Default Credentials reach the tools in several
+# shapes: a google-auth exception while building credentials, or a gRPC
+# UNAVAILABLE ("Getting metadata from plugin failed with error:
+# Reauthentication is needed...") when the token refresh fails mid-call. The
+# latter reads like a Google outage, so both are turned into one clear error.
+_REAUTH_COMMAND = (
+    "gcloud auth application-default login "
+    "--client-id-file=<path to your OAuth client JSON> "
+    "--scopes=https://www.googleapis.com/auth/adwords,"
+    "https://www.googleapis.com/auth/cloud-platform"
+)
+_AUTH_FAILURE_MARKERS = (
+    "reauthentication is needed",
+    "getting metadata from plugin failed",
+    "invalid_grant",
+    "token has been expired or revoked",
+)
+
 # MonthOfYear enum values are offset (UNSPECIFIED=0, UNKNOWN=1, JANUARY=2), so
 # calendar month numbers must never be used as enum values directly. This
 # table maps a 1-based calendar month to its enum *name*.
@@ -105,9 +130,87 @@ _FORECAST_METRICS = (
 # https://developers.google.com/google-ads/api/data/codes-formats.
 
 
+def _credentials_error(ex: Exception) -> ToolError | None:
+    """Returns a clear ToolError if ``ex`` is a sign-in failure, else None."""
+    if isinstance(ex, google.auth.exceptions.GoogleAuthError):
+        detail = str(ex)
+    elif isinstance(ex, grpc.RpcError):
+        code = ex.code() if callable(getattr(ex, "code", None)) else None
+        details = ex.details() if callable(getattr(ex, "details", None)) else ""
+        detail = details or str(ex)
+        if code != grpc.StatusCode.UNAUTHENTICATED and not any(
+            marker in detail.lower() for marker in _AUTH_FAILURE_MARKERS
+        ):
+            return None
+    elif isinstance(ex, GoogleAdsException):
+        errors = getattr(ex.failure, "errors", [])
+        try:
+            is_auth = any(
+                "authentication_error" in error.error_code for error in errors
+            )
+        except TypeError:
+            is_auth = False
+        if not is_auth:
+            return None
+        detail = utils.format_google_ads_error(ex)
+    else:
+        return None
+
+    if utils.is_remote_oauth_mode():
+        fix = (
+            "Sign in to the Google Ads MCP server again (reconnect it in your "
+            "MCP client), then retry the same call."
+        )
+    else:
+        fix = (
+            "Sign in again with:\n\n"
+            f"  {_REAUTH_COMMAND}\n\n"
+            "then retry the same call. If calls still fail after signing in, "
+            "reconnect the MCP server (in Claude Code: /mcp)."
+        )
+    return ToolError(
+        "Google Ads sign-in has expired or is missing. This is a local "
+        f"credentials problem, not a Google outage. {fix}\n"
+        f"Original error: {detail}"
+    )
+
+
 def _raise_tool_error(ex: GoogleAdsException) -> None:
     """Converts a GoogleAdsException into a ToolError and raises it."""
-    raise ToolError(utils.format_google_ads_error(ex)) from ex
+    raise _credentials_error(ex) or ToolError(
+        utils.format_google_ads_error(ex)
+    ) from ex
+
+
+def _get_client(login_customer_id: str | int | None = None) -> GoogleAdsClient:
+    """Builds a Google Ads client, turning sign-in failures into a ToolError."""
+    try:
+        return utils.get_googleads_client(login_customer_id=login_customer_id)
+    except google.auth.exceptions.GoogleAuthError as ex:
+        raise _credentials_error(ex) from ex
+
+
+def _account_currency(client: GoogleAdsClient, customer_id: str) -> str | None:
+    """Returns the account's currency code, or None if it cannot be read."""
+    if customer_id not in _currency_by_customer:
+        currency = None
+        try:
+            service = utils.get_googleads_service_from_client(
+                client, "GoogleAdsService"
+            )
+            rows = service.search(
+                customer_id=customer_id,
+                query="SELECT customer.currency_code FROM customer LIMIT 1",
+            )
+            currency = (
+                next((row.customer.currency_code for row in rows), None) or None
+            )
+        except (GoogleAdsException, grpc.RpcError) as ex:
+            utils.logger.debug(
+                "ads_mcp.planning could not read currency: %s", ex
+            )
+        _currency_by_customer[customer_id] = currency
+    return _currency_by_customer[customer_id]
 
 
 def _throttle(customer_id: str) -> None:
@@ -158,6 +261,11 @@ def _call_planning_method(
         _throttle(customer_id)
         try:
             return method(request=request)
+        except (google.auth.exceptions.GoogleAuthError, grpc.RpcError) as ex:
+            error = _credentials_error(ex)
+            if error:
+                raise error from ex
+            raise
         except GoogleAdsException as ex:
             delay = _quota_retry_delay(ex, attempt)
             if delay is None or attempt == _MAX_ATTEMPTS:
@@ -304,9 +412,9 @@ def _format_keyword_metrics(
         )
 
     if include_monthly_search_volumes:
-        formatted["monthly_search_volumes"] = _format_monthly_volumes(
-            metrics.monthly_search_volumes
-        )
+        monthly = _format_monthly_volumes(metrics.monthly_search_volumes)
+        formatted["monthly_search_volumes"] = monthly
+        formatted["trend"] = planning_trends.summarize_monthly_volumes(monthly)
 
     return formatted
 
@@ -424,8 +532,9 @@ def generate_keyword_ideas(
         keyword_plan_network: GOOGLE_SEARCH or GOOGLE_SEARCH_AND_PARTNERS.
         include_adult_keywords: Whether adult keywords may be returned.
         include_monthly_search_volumes: Adds a month-by-month search volume
-          breakdown to each idea. This makes the response much larger, so only
-          enable it when seasonality matters.
+          breakdown and a `trend` summary (see
+          `generate_keyword_historical_metrics`) to each idea. This makes the
+          response much larger, so only enable it when seasonality matters.
         limit: How many ideas to return. Ideas are sorted by average monthly
           searches (highest first) and then truncated, so raise this to see
           more of the long tail.
@@ -433,14 +542,18 @@ def generate_keyword_ideas(
           login-customer-id header.
 
     Returns:
-        A dict with `total_ideas` (how many ideas the API reports in total),
-        `fetched_ideas` (how many were fetched and ranked - at most 10,000),
-        `returned_ideas` (how many are included after applying `limit`) and
-        `ideas`, a list of dicts with the keyword text, average monthly
-        searches, competition level and index, and top-of-page bid estimates
-        in micros (1,000,000 micros = one unit of the account currency). A
-        metric is null when Google has no data for it, which is common for
-        low-volume keywords; null is not the same as zero.
+        A dict with `currency_code` (the account currency that bid estimates
+        are in, or null if it could not be read), `total_ideas` (how many ideas
+        the API reports in total), `fetched_ideas` (how many were fetched and
+        ranked - at most 10,000), `returned_ideas` (how many are included after
+        applying `limit`) and `ideas`, a list of dicts with the keyword text,
+        average monthly searches, competition level and index, and
+        top-of-page bid estimates in micros (1,000,000 micros = one unit of
+        the account currency). A metric is null when Google has no data for
+        it, which is common for low-volume keywords; null is not the same as
+        zero. With monthly volumes, an idea whose monthly series exactly
+        matches an earlier idea's carries `same_bucket_as` (see
+        `generate_keyword_historical_metrics`).
     """
     if site and (keywords or page_url):
         raise ToolError(
@@ -462,7 +575,7 @@ def generate_keyword_ideas(
 
     geo_targets = _normalize_geo_targets(geo_target_constants)
 
-    client = utils.get_googleads_client(login_customer_id=login_customer_id)
+    client = _get_client(login_customer_id=login_customer_id)
 
     request = client.get_type("GenerateKeywordIdeasRequest")
     request.customer_id = utils.clean_customer_id(customer_id)
@@ -527,8 +640,10 @@ def generate_keyword_ideas(
         }
         for result in results[:limit]
     ]
+    planning_trends.mark_same_buckets(ideas)
 
     return {
+        "currency_code": _account_currency(client, request.customer_id),
         "total_ideas": max(response.total_size, len(results)),
         "fetched_ideas": len(results),
         "returned_ideas": len(ideas),
@@ -549,7 +664,7 @@ def generate_keyword_historical_metrics(
     include_average_cpc: bool = True,
     include_monthly_search_volumes: bool = False,
     login_customer_id: str | int | None = None,
-) -> List[Dict[str, Any]]:
+) -> Dict[str, Any]:
     """Looks up historical search volume, competition and CPC for keywords.
 
     Use this on a shortlist of keywords you already have - typically the ideas
@@ -558,8 +673,9 @@ def generate_keyword_historical_metrics(
     `generate_keyword_ideas`; to read keywords already in an account, use the
     `search` tool on the `ad_group_criterion` resource.
 
-    Note that the API groups close variants of a keyword together, so fewer
-    rows may come back than keywords you asked about.
+    Close variants ("flag pull" / "flag pulls") may come back folded into one
+    row (listed in `close_variants`) or as separate rows with identical
+    numbers. Either way they are one bucket of demand: do not add them up.
 
     Args:
         customer_id: The id of the customer. Punctuation is stripped, so
@@ -585,17 +701,36 @@ def generate_keyword_historical_metrics(
         end_year_month: Last month of the historical window, "YYYY-MM".
         include_average_cpc: Whether to include the average CPC per keyword.
         include_monthly_search_volumes: Adds a month-by-month search volume
-          breakdown to each keyword.
+          breakdown and a `trend` summary to each keyword. Ask for a 24-month
+          window to get the year-over-year change and to tell recurring
+          spikes from one-offs.
         login_customer_id: Optional manager customer ID to use as the
           login-customer-id header.
 
     Returns:
-        A list of dicts with the keyword text, any close variants folded into
-        it, average monthly searches, competition level and index, top-of-page
+        A dict with `currency_code` (the account currency that monetary values
+        are in, or null if it could not be read) and `keywords`, a list of
+        dicts with the keyword text, any close variants folded into it,
+        average monthly searches, competition level and index, top-of-page
         bid estimates and (when requested) average CPC. All monetary values
         are in micros (1,000,000 micros = one unit of the account currency).
         A metric is null when Google has no data for it; null is not the same
         as zero.
+
+        With monthly volumes, each keyword also has `monthly_search_volumes`
+        ({"YYYY-MM": searches}) and `trend`, summarizing the last 12 months:
+        `window`, `sparkline` (oldest to newest, scaled to the keyword's own
+        range), `median_monthly_searches`, `direction` (rising / stable /
+        declining, from `yoy_change_pct`, both null without the prior 12
+        months; a one-off spike month is left out of the comparison),
+        `seasonal` (peak month at least 2x the mean), `peak_month`,
+        and `spike`: null, or the month at least 5x the median of the other
+        eleven, with its `searches`, `avg_without_spike` and `recurring`
+        (whether the same month spiked a year earlier; null without the prior
+        year). A one-off spike inflates `avg_monthly_searches`; report
+        `avg_without_spike` as typical demand instead. A keyword whose monthly
+        series exactly matches an earlier row's carries `same_bucket_as` with
+        that row's text.
     """
     if not keywords:
         raise ToolError("`keywords` must contain at least one keyword.")
@@ -614,7 +749,7 @@ def generate_keyword_historical_metrics(
 
     geo_targets = _normalize_geo_targets(geo_target_constants)
 
-    client = utils.get_googleads_client(login_customer_id=login_customer_id)
+    client = _get_client(login_customer_id=login_customer_id)
 
     request = client.get_type("GenerateKeywordHistoricalMetricsRequest")
     request.customer_id = utils.clean_customer_id(customer_id)
@@ -673,8 +808,12 @@ def generate_keyword_historical_metrics(
             )
         )
         metrics.append(row)
+    planning_trends.mark_same_buckets(metrics)
 
-    return metrics
+    return {
+        "currency_code": _account_currency(client, request.customer_id),
+        "keywords": metrics,
+    }
 
 
 @planning_mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
@@ -762,7 +901,7 @@ def generate_keyword_forecast_metrics(
             start_date, _DEFAULT_FORECAST_LENGTH_DAYS, "start_date"
         )
 
-    client = utils.get_googleads_client(login_customer_id=login_customer_id)
+    client = _get_client(login_customer_id=login_customer_id)
 
     match_type_enum = _enum_value(
         client,
@@ -879,7 +1018,7 @@ def suggest_geo_target_constants(
             "`location_names` must contain at least one location name."
         )
 
-    client = utils.get_googleads_client()
+    client = _get_client()
 
     request = client.get_type("SuggestGeoTargetConstantsRequest")
     request.location_names.names.extend(location_names)
@@ -903,6 +1042,11 @@ def suggest_geo_target_constants(
         response = service.suggest_geo_target_constants(request=request)
     except GoogleAdsException as ex:
         _raise_tool_error(ex)
+    except (google.auth.exceptions.GoogleAuthError, grpc.RpcError) as ex:
+        error = _credentials_error(ex)
+        if error:
+            raise error from ex
+        raise
 
     return [
         {

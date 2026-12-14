@@ -184,6 +184,16 @@ The `planning` tools call the Keyword Planner (`KeywordPlanIdeaService`), which 
 
 Keyword planning requests are limited to [1 request per second per customer ID](https://developers.google.com/google-ads/api/docs/best-practices/quotas). The `planning` tools space out calls for the same customer automatically and retry short-lived quota errors.
 
+When Application Default Credentials expire, the `planning` tools return a "Google Ads sign-in has expired or is missing" error with the command to sign in again. Run it with your own OAuth client file and both scopes; the plain `gcloud auth application-default login` that gcloud suggests produces credentials without the Google Ads scope:
+
+```sh
+gcloud auth application-default login \
+  --client-id-file=<path to your OAuth client JSON> \
+  --scopes=https://www.googleapis.com/auth/adwords,https://www.googleapis.com/auth/cloud-platform
+```
+
+If sign-in expires about daily on a Google Workspace account, the likely cause is the Workspace **Google Cloud session control** policy (Admin console, Security, Google Cloud session control), which forces re-authentication of gcloud credentials after a set time. A Workspace admin can lengthen that interval or exempt trusted apps.
+
 ### Available Resources
 
 | Resource URI | Description |
